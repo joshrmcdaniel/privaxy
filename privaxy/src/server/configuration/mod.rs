@@ -96,8 +96,7 @@ pub struct Configuration {
     pub userscripts: UserScriptsConfig,
 }
 
-/// Opt-in diagnostics. Off by default — these add visible/observable behavior to
-/// proxied pages, so they should only be enabled while troubleshooting.
+/// Scriptlet diagnostics and persistent server logging preferences.
 #[derive(Debug, Clone, Default, Deserialize, Serialize, PartialEq, Eq)]
 pub struct DebugConfig {
     /// Surface errors thrown by injected uBO scriptlets to the page console
@@ -110,6 +109,39 @@ pub struct DebugConfig {
     /// logs remain governed by `RUST_LOG`. Defaults to `info`.
     #[serde(default)]
     pub log_level: crate::logging::LogLevel,
+    /// Case-insensitive hostname patterns omitted from all server log outputs.
+    #[serde(default)]
+    pub log_excluded_domains: Vec<String>,
+    /// Case-insensitive literal message substrings omitted from server logs.
+    #[serde(default)]
+    pub log_excluded_messages: Vec<String>,
+}
+
+impl DebugConfig {
+    pub fn validate(&self) -> Result<(), String> {
+        if self.log_excluded_domains.len() > 1000
+            || self.log_excluded_domains.iter().any(|pattern| {
+                let pattern = pattern.trim();
+                pattern.trim_end_matches('.').is_empty()
+                    || pattern.len() > 253
+                    || !pattern
+                        .bytes()
+                        .all(|b| b.is_ascii_alphanumeric() || b".-*?".contains(&b))
+            })
+        {
+            return Err("Use at most 1,000 log domain patterns, without schemes, ports, or paths (for example example.com or *.example.com)".into());
+        }
+        if self.log_excluded_messages.len() > 1000
+            || self.log_excluded_messages.iter().any(|message| {
+                message.trim().is_empty()
+                    || message.len() > 1024
+                    || message.chars().any(char::is_control)
+            })
+        {
+            return Err("Use at most 1,000 log message exclusions, each 1–1,024 bytes without control characters".into());
+        }
+        Ok(())
+    }
 }
 
 #[derive(Debug, Default, Serialize)]
