@@ -1,7 +1,8 @@
 use crate::blocker_utils::{build_resource_from_file_contents, read_redirectable_resource_mapping};
-use crate::filter_list::{preprocess, FilterList, TRUSTED_SCRIPTLETS};
+use crate::filter_list::{parse_options, preprocess, FilterList, RESPONSE_PERMISSIONS};
+use crate::response_filter::Candidates;
 use adblock::lists::FilterSet;
-use adblock::request::Request;
+use adblock::request::{Request, RequestError};
 use adblock::resources::Resource;
 use adblock::Engine;
 use include_dir::{include_dir, Dir};
@@ -87,12 +88,6 @@ lazy_static! {
     };
 }
 
-/// A `BlockerResult` representing "no filter matched", used whenever matching is
-/// bypassed (blocking disabled, unparseable request).
-fn unmatched_result() -> adblock::blocker::BlockerResult {
-    adblock::blocker::BlockerResult::default()
-}
-
 /// Build an engine from raw filter lists. CPU-heavy — seconds for full-size
 /// lists — so callers must not run it on an async task directly.
 fn build_engine(filters: Vec<FilterList>) -> Engine {
@@ -116,41 +111,21 @@ fn build_engine(filters: Vec<FilterList>) -> Engine {
                 parsed.unknown_conditions
             );
         }
-        let options = adblock::lists::ParseOptions {
-            permissions: if filter.trusted {
-                TRUSTED_SCRIPTLETS
-            } else {
-                Default::default()
-            },
-            ..Default::default()
-        };
-        // The engine parses complete lists iteratively. Preserve their trust
-        // permissions and use its source metadata for rejection diagnostics.
-        let contents = parsed
-            .lines
-            .into_iter()
-            .filter(|line| {
-                !line.is_empty()
-                    && !line.starts_with('!')
-                    && !line.starts_with("[Adblock")
-                    && !line.strip_prefix('#').is_some_and(|rest| {
-                        rest.is_empty() || rest.starts_with(char::is_whitespace)
-                    })
-            })
-            .collect::<Vec<_>>()
-            .join("\n");
-        filter_set.add_filter_list(contents, options);
+        let options = parse_options(filter.trusted);
+        // Submit each list intact. Network, response and cosmetic rules share
+        // the same parser, permissions and rejection diagnostics.
+        filter_set.add_filter_list(parsed.lines.join("\n"), options);
         sources.push((filter.name, options));
     }
 
     let mut adblock_engine = Engine::new_with_filter_set(filter_set);
-    for (source, (name, options)) in adblock_engine
-        .get_debug_info()
-        .source_info
-        .into_iter()
-        .zip(sources)
-    {
-        if source.parse_error == 0 {
+    let debug = adblock_engine.get_debug_info();
+    for modifier in debug.disabled_response_modifiers {
+        log::warn!("{modifier} rule limit exceeded, disabling this modifier for this snapshot");
+    }
+    for (source, (name, options)) in debug.source_info.into_iter().zip(sources) {
+        let unsupported = source.parse_error;
+        if unsupported == 0 {
             continue;
         }
         let mut rejection_reasons = BTreeMap::<String, usize>::new();
@@ -168,7 +143,6 @@ fn build_engine(filters: Vec<FilterList>) -> Engine {
             }
         }
         let supported = source.network_filter_count + source.cosmetic_filter_count;
-        let unsupported = source.parse_error;
         let reasons = rejection_reasons
             .iter()
             .map(|(reason, count)| format!("{count} {reason}"))
@@ -233,7 +207,7 @@ fn cosmetic_response(engine: &Engine, url: &str) -> CosmeticBlockerResult {
 
 /// Shared handle to the adblock engine.
 ///
-/// adblock 0.12's `Engine` is `Send + Sync` (the crate statically asserts it),
+/// adblock's `Engine` is `Send + Sync` (the crate statically asserts it),
 /// so matching no longer needs the historical dedicated blocker thread and its
 /// per-request channel round-trip: network checks run inline on the calling
 /// task (they are microsecond-scale), while the heavier cosmetic lookups and
@@ -251,15 +225,27 @@ impl AdblockRequester {
     pub(crate) fn new(blocking_disabled: BlockingDisabledStore) -> Self {
         // Use an empty filter set until the configured lists finish loading.
         Self {
-            engine: Arc::new(RwLock::new(Arc::new(Engine::new_with_filter_set(
-                FilterSet::new(true),
-            )))),
+            engine: Default::default(),
             blocking_disabled,
         }
     }
 
-    fn current_engine(&self) -> Arc<Engine> {
-        self.engine.read().unwrap().clone()
+    pub(crate) fn blocking_disabled_store(&self) -> BlockingDisabledStore {
+        self.blocking_disabled.clone()
+    }
+
+    // Read the same engine that handles traffic, including while blocking is
+    // paused. A failed rebuild leaves the previous status in effect.
+    pub(crate) fn disabled_response_modifiers(&self) -> Vec<&'static str> {
+        self.engine.read().unwrap().disabled_response_modifiers()
+    }
+
+    pub(crate) fn snapshot(&self) -> FilterSnapshot {
+        FilterSnapshot(
+            self.blocking_disabled
+                .is_enabled()
+                .then(|| self.engine.read().unwrap().clone()),
+        )
     }
 
     pub(crate) async fn replace_engine(&self, filters: Vec<FilterList>) {
@@ -267,17 +253,22 @@ impl AdblockRequester {
             .await
             .expect("engine build task panicked");
 
-        *self.engine.write().unwrap() = Arc::new(new_engine);
+        // Drop the old engine outside the write lock.
+        let old = std::mem::replace(&mut *self.engine.write().unwrap(), Arc::new(new_engine));
+        drop(old);
     }
+}
 
+/// Pin the network decision, modifiers and both HTML lookups to one generation.
+pub(crate) struct FilterSnapshot(Option<Arc<Engine>>);
+
+impl FilterSnapshot {
     pub(crate) async fn get_cosmetic_response(&self, url: String) -> CosmeticBlockerResult {
-        if !self.blocking_disabled.is_enabled() {
+        let Some(filters) = self.0.clone() else {
             return CosmeticBlockerResult::empty();
-        }
+        };
 
-        let engine = self.current_engine();
-
-        tokio::task::spawn_blocking(move || cosmetic_response(&engine, &url))
+        tokio::task::spawn_blocking(move || cosmetic_response(&filters, &url))
             .await
             .expect("cosmetic lookup task panicked")
     }
@@ -291,44 +282,56 @@ impl AdblockRequester {
         ids: Vec<String>,
         exceptions: HashSet<String>,
     ) -> Vec<String> {
-        if !self.blocking_disabled.is_enabled() {
+        let Some(filters) = self.0.clone() else {
             return Vec::new();
-        }
-
-        let engine = self.current_engine();
+        };
 
         tokio::task::spawn_blocking(move || {
-            engine.hidden_class_id_selectors(&classes, &ids, &exceptions)
+            filters.hidden_class_id_selectors(&classes, &ids, &exceptions)
         })
         .await
         .expect("generic selector lookup task panicked")
     }
 
-    pub(crate) fn is_network_url_blocked(
+    pub(crate) fn match_request(
         &self,
         network_url: &str,
+        referer: &str,
         // adblock-rust request type string (e.g. "script", "xmlhttprequest",
         // "image", "sub_frame", "document"). Required for the engine to honour
         // type-scoped filter and exception rules ($script, $xhr, $image, …);
         // passing a constant here silently defeats those rules.
-        referer: &str,
         request_type: &str,
         method: &str,
-    ) -> (bool, adblock::blocker::BlockerResult) {
-        if !self.blocking_disabled.is_enabled() {
-            return (false, unmatched_result());
-        }
-
-        let request = match Request::new(network_url, referer, request_type, method) {
-            Ok(request) => request,
-            // An unparseable URL cannot be matched against filters; let it
-            // through rather than failing the whole request.
-            Err(_) => return (false, unmatched_result()),
+    ) -> (adblock::blocker::BlockerResult, Candidates) {
+        let Some(filters) = &self.0 else {
+            return Default::default();
         };
 
-        let blocker_result = self.current_engine().check_network_request(&request);
+        // 0.14 rejects malformed nonempty source URLs. Apply the same
+        // first-party fallback as a missing or non-UTF-8 Referer.
+        let source = if referer.trim().is_empty() {
+            network_url
+        } else {
+            referer
+        };
+        let request = match Request::new(network_url, source, request_type, method) {
+            Err(RequestError::SourceHostnameParseError) => {
+                Request::new(network_url, network_url, request_type, method)
+            }
+            result => result,
+        };
+        let Ok(request) = request else {
+            return Default::default();
+        };
 
-        (blocker_result.should_block(), blocker_result)
+        let result = filters.check_network_request(&request);
+        let candidates = if result.should_block() {
+            Candidates::default()
+        } else {
+            Candidates::new(filters.get_response_actions(&request, RESPONSE_PERMISSIONS))
+        };
+        (result, candidates)
     }
 }
 
@@ -412,14 +415,13 @@ mod tests {
 
     #[tokio::test]
     async fn empty_engine_blocks_nothing() {
-        let (blocked, result) = requester().is_network_url_blocked(
+        let (result, _) = requester().snapshot().match_request(
             "https://ads.example.com/track.js",
             "https://example.com/",
             "script",
             "GET",
         );
 
-        assert!(!blocked);
         assert!(!result.should_block());
     }
 
@@ -430,24 +432,23 @@ mod tests {
             .replace_engine(vec![list("||ads.example.com^")])
             .await;
 
-        let (blocked, result) = requester.is_network_url_blocked(
+        let (result, _) = requester.snapshot().match_request(
             "https://ads.example.com/track.js",
             "https://example.com/",
             "script",
             "GET",
         );
 
-        assert!(blocked);
         assert!(result.should_block());
 
-        let (blocked, _result) = requester.is_network_url_blocked(
+        let (result, _) = requester.snapshot().match_request(
             "https://example.com/site.js",
             "https://example.com/",
             "script",
             "GET",
         );
 
-        assert!(!blocked);
+        assert!(!result.should_block());
     }
 
     #[tokio::test]
@@ -464,14 +465,42 @@ mod tests {
             ("ad", "HEAD", false),
             ("ad/allowed", "POST", false),
         ] {
-            let (blocked, _) = requester.is_network_url_blocked(
+            let (result, _) = requester.snapshot().match_request(
                 &format!("https://example.test/{path}"),
                 "https://example.test/",
                 "xmlhttprequest",
                 method,
             );
-            assert_eq!(blocked, expected, "{method} {path}");
+            assert_eq!(result.should_block(), expected, "{method} {path}");
         }
+    }
+
+    #[tokio::test]
+    async fn active_requests_keep_response_and_cosmetic_rules_from_one_generation() {
+        let requester = requester();
+        let mut trusted = list("||example.test^$replace=/old/changed/\nexample.test###old");
+        trusted.trusted = true;
+        requester.replace_engine(vec![trusted]).await;
+        let first = requester.snapshot();
+        requester
+            .replace_engine(vec![list("||example.test^\nexample.test###new")])
+            .await;
+        let url = "https://example.test/";
+        let (result, modifiers) = first.match_request(url, url, "document", "GET");
+        assert!(!result.should_block());
+        assert_eq!(modifiers.apply(b"old").unwrap().as_deref(), Some("changed"));
+        assert_eq!(
+            first
+                .get_cosmetic_response(url.into())
+                .await
+                .hidden_selectors,
+            ["#old"]
+        );
+        let (result, mut modifiers) = requester
+            .snapshot()
+            .match_request(url, url, "document", "GET");
+        assert!(result.should_block());
+        assert!(!modifiers.select_media(false));
     }
 
     #[tokio::test]
@@ -482,16 +511,17 @@ mod tests {
             .await;
         requester.blocking_disabled.set(false);
 
-        let (blocked, _result) = requester.is_network_url_blocked(
+        let (result, _) = requester.snapshot().match_request(
             "https://ads.example.com/track.js",
             "https://example.com/",
             "script",
             "GET",
         );
 
-        assert!(!blocked);
+        assert!(!result.should_block());
 
         let cosmetic = requester
+            .snapshot()
             .get_cosmetic_response(String::from("https://example.com/"))
             .await;
         assert!(cosmetic.hidden_selectors.is_empty());
@@ -508,6 +538,7 @@ mod tests {
         // class-indexed generic one, which only the end-of-body lookup —
         // fed with the classes present in the document — should return.
         let cosmetic = requester
+            .snapshot()
             .get_cosmetic_response(String::from("https://example.com/"))
             .await;
         assert!(cosmetic
@@ -516,6 +547,7 @@ mod tests {
         assert!(!cosmetic.generichide);
 
         let generic = requester
+            .snapshot()
             .get_generic_class_id_selectors(
                 vec![String::from("generic-ad-class")],
                 Vec::new(),

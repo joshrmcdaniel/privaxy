@@ -40,12 +40,24 @@ pub(crate) fn http_client_builder() -> reqwest::ClientBuilder {
         .http2_max_header_list_size(MAX_HTTP2_HEADER_LIST_SIZE)
 }
 
+// Only decode a proxied representation after checking its status, ranges
+// and complete encoding list. The shared client for subscriptions, GM and
+// DoH still uses reqwest's automatic decoding.
+fn proxy_client_builder() -> reqwest::ClientBuilder {
+    http_client_builder()
+        .no_gzip()
+        .no_brotli()
+        .no_deflate()
+        .no_zstd()
+}
+
 #[derive(Clone)]
 pub(crate) struct UpstreamClients {
     // Global clients remain available for policy-directed DoH redirects and
     // GM requests, whose destination checks must not inherit a CONNECT pin.
     pub http: reqwest::Client,
     pub upgrade: UpgradeClient,
+    proxy_http: reqwest::Client,
     pinned: Option<(reqwest::Client, UpgradeClient)>,
     upgrade_tls: rustls::ClientConfig,
     #[cfg(test)]
@@ -57,12 +69,20 @@ impl UpstreamClients {
         let tls = rustls::ClientConfig::builder()
             .with_native_roots()?
             .with_no_client_auth();
-        Ok(Self::from_config(http, tls))
+        let proxy_http = proxy_client_builder()
+            .build()
+            .map_err(std::io::Error::other)?;
+        Ok(Self::from_config(http, proxy_http, tls))
     }
 
-    fn from_config(http: reqwest::Client, upgrade_tls: rustls::ClientConfig) -> Self {
+    fn from_config(
+        http: reqwest::Client,
+        proxy_http: reqwest::Client,
+        upgrade_tls: rustls::ClientConfig,
+    ) -> Self {
         Self {
             http,
+            proxy_http,
             upgrade: upgrade_client(&upgrade_tls, None),
             pinned: None,
             upgrade_tls,
@@ -82,7 +102,7 @@ impl UpstreamClients {
         // The URI carries the original port. A zero resolver port lets the
         // HTTP client use that URI port, including explicit default ports.
         let builder =
-            http_client_builder().resolve(identity.host(), SocketAddr::new(destination.ip(), 0));
+            proxy_client_builder().resolve(identity.host(), SocketAddr::new(destination.ip(), 0));
         #[cfg(test)]
         let builder = match &self.test_roots {
             Some(roots) => builder.tls_certs_only(roots.clone()),
@@ -100,7 +120,7 @@ impl UpstreamClients {
     pub fn proxy_clients(&self) -> (reqwest::Client, UpgradeClient) {
         self.pinned
             .clone()
-            .unwrap_or_else(|| (self.http.clone(), self.upgrade.clone()))
+            .unwrap_or_else(|| (self.proxy_http.clone(), self.upgrade.clone()))
     }
 
     #[cfg(test)]
@@ -120,7 +140,11 @@ impl UpstreamClients {
             .tls_certs_only(roots.clone())
             .build()
             .unwrap();
-        let mut clients = Self::from_config(http, tls);
+        let proxy_http = proxy_client_builder()
+            .tls_certs_only(roots.clone())
+            .build()
+            .unwrap();
+        let mut clients = Self::from_config(http, proxy_http, tls);
         clients.test_roots = Some(roots);
         clients
     }

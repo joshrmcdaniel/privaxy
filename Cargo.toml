@@ -1,6 +1,11 @@
 [workspace]
 members = ["web_frontend", "privaxy"]
+exclude = ["vendor/adblock"]
 resolver = "2"
+
+[patch.crates-io]
+# Response modifiers and list permissions. See vendor/adblock/PRIVAXY.md.
+adblock = { path = "vendor/adblock" }
 
 [profile.release]
 lto = true

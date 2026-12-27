@@ -16,6 +16,7 @@ mod exclude;
 mod exclusions_page;
 mod filter_edit;
 mod filter_failures;
+mod filter_status;
 mod filterlists;
 mod filters;
 mod footer;
@@ -115,7 +116,7 @@ fn switch(route: Route) -> Html {
         }
     }
 
-    let navigation = html! {
+    let navigation = html! { <>
         <nav class="bg-gray-800">
       <div class="max-w-7xl mx-auto px-4 sm:px-6 lg:px-8">
         <div class="flex flex-wrap items-center justify-between gap-2 py-3">
@@ -130,7 +131,9 @@ fn switch(route: Route) -> Html {
           <LogoutButton />
         </div>
       </div>
-    </nav> };
+    </nav>
+    <filter_status::FilterLimitWarning />
+    </> };
 
     match route {
         Route::Dashboard => {

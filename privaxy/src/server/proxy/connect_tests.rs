@@ -2,6 +2,7 @@
 //! these fixtures never load configuration, production CAs or public services.
 use super::*;
 use crate::blocker::BlockingDisabledStore;
+use crate::filter_list::FilterList;
 use crate::proxy::{gm::storage::GmStorageStore, userscripts::UserScriptStore};
 use http_body_util::BodyExt;
 use openssl::{
@@ -15,6 +16,7 @@ use openssl::{
         X509NameBuilder, X509,
     },
 };
+use reqwest::Client;
 use rustls::{
     pki_types::{CertificateDer, PrivateKeyDer, ServerName},
     ClientConfig, ServerConfig,
@@ -32,6 +34,9 @@ use tokio::{
     time::timeout,
 };
 use tokio_rustls::{client::TlsStream, LazyConfigAcceptor, TlsConnector};
+
+#[path = "response_tests.rs"]
+mod response_tests;
 
 const TEST_TIMEOUT: Duration = Duration::from_secs(15);
 
@@ -141,6 +146,8 @@ impl Drop for Task {
 
 struct Proxy {
     addr: SocketAddr,
+    blocker: AdblockRequester,
+    disabled: BlockingDisabledStore,
     _task: Task,
 }
 
@@ -154,7 +161,9 @@ impl Proxy {
         let addr = listener.local_addr().unwrap();
         let clients = UpstreamClients::with_test_roots(&[der(&pki().upstream.0)]);
         let cache = CertCache::new(pki().proxy.0.clone(), pki().proxy.1.clone());
-        let blocker = AdblockRequester::new(BlockingDisabledStore(Arc::new(RwLock::new(false))));
+        let disabled = BlockingDisabledStore(Arc::new(RwLock::new(false)));
+        let requester = AdblockRequester::new(disabled.clone());
+        let blocker = requester.clone();
         let (events, _) = broadcast::channel(4);
         let task = tokio::spawn(async move {
             let mut sessions = JoinSet::new();
@@ -196,8 +205,34 @@ impl Proxy {
         });
         Self {
             addr,
+            blocker: requester,
+            disabled,
             _task: Task(task),
         }
+    }
+
+    async fn rules(&self, lines: &str) {
+        self.blocker
+            .replace_engine(vec![FilterList {
+                name: "fixture".into(),
+                contents: lines.into(),
+                trusted: true,
+            }])
+            .await;
+    }
+
+    fn client(&self) -> Client {
+        Client::builder()
+            .no_proxy()
+            .proxy(reqwest::Proxy::all(format!("http://{}", self.addr)).unwrap())
+            .no_gzip()
+            .no_brotli()
+            .no_deflate()
+            .no_zstd()
+            .redirect(reqwest::redirect::Policy::none())
+            .timeout(TEST_TIMEOUT)
+            .build()
+            .unwrap()
     }
 
     async fn connect(

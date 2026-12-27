@@ -34,6 +34,7 @@ pub mod configuration;
 mod filter_list;
 pub mod logging;
 mod proxy;
+mod response_filter;
 pub mod statistics;
 mod web_gui;
 
@@ -106,7 +107,11 @@ pub(crate) fn parse_ip_address(ip_str: &str) -> IpAddr {
     IpAddr::from_str(ip_str).unwrap()
 }
 
-async fn handle_signals(statistics: statistics::Statistics) -> (Arc<Notify>, Arc<Notify>) {
+async fn handle_signals(
+    statistics: statistics::Statistics,
+    updater: tokio::sync::mpsc::Sender<configuration::Configuration>,
+    save_lock: Arc<tokio::sync::Mutex<()>>,
+) -> (Arc<Notify>, Arc<Notify>) {
     let notify_shutdown = Arc::new(Notify::new());
     let notify_reload = Arc::new(Notify::new());
     let notify_shutdown_clone = notify_shutdown.clone();
@@ -125,6 +130,21 @@ async fn handle_signals(statistics: statistics::Statistics) -> (Arc<Notify>, Arc
                 _ = hup_signal.recv() => {
                     log::info!("Received SIGHUP signal, restarting child processes...");
                     notify_reload_clone.notify_waiters();
+                    // UI saves already enqueue filters. File edits need the same
+                    // path, without holding up either listener for a rebuild.
+                    let updater = updater.clone();
+                    let save_lock = save_lock.clone();
+                    tokio::spawn(async move {
+                        let _guard = save_lock.lock().await;
+                        match configuration::Configuration::read_from_home().await {
+                            Ok(config) => {
+                                if updater.send(config).await.is_err() {
+                                    log::error!("Filter updater unavailable on SIGHUP");
+                                }
+                            }
+                            Err(error) => log::error!("Keeping previous filters on SIGHUP: {error}"),
+                        }
+                    });
                 }
                 _ = async { tokio::select! { _ = term_signal.recv() => {}, _ = int_signal.recv() => {} } } => {
                     log::info!("Shutting down; flushing persistent statistics...");
@@ -158,8 +178,7 @@ pub async fn start_privaxy() -> PrivaxyServer {
     // configured level is applied once the configuration is read below.
     let log_handle = logging::init(logging::LogLevel::default().to_level_filter());
 
-    // We use reqwest instead of hyper's client to perform most of the proxying as it's more convenient
-    // to handle compression as well as offers a more convenient interface.
+    // Shared auto-decoding client for subscriptions and other internal requests.
     let client = http_client_builder().build().unwrap();
 
     let configuration = match configuration::Configuration::read_from_home().await {
@@ -254,9 +273,14 @@ pub async fn start_privaxy() -> PrivaxyServer {
 
     let configuration_save_lock = Arc::new(tokio::sync::Mutex::new(()));
 
-    let (_notify_shutdown, notify_reload) = handle_signals(statistics.clone()).await;
+    let (_notify_shutdown, notify_reload) = handle_signals(
+        statistics.clone(),
+        configuration_updater_tx.clone(),
+        configuration_save_lock.clone(),
+    )
+    .await;
 
-    let block_disable_ref = blocking_disabled_store.clone();
+    let frontend_blocker = blocker_requester.clone();
     let local_exclusion_store_ref = local_exclusion_store.clone();
     let tls_failure_store_ref = tls_failure_store.clone();
     let filter_failure_store_ref = filter_failure_store.clone();
@@ -284,7 +308,7 @@ pub async fn start_privaxy() -> PrivaxyServer {
                 gm_storage_ref.clone(),
                 private_network_access_ref.clone(),
                 stats_clone.clone(),
-                block_disable_ref.clone(),
+                frontend_blocker.clone(),
                 configuration_updater_tx_ref.clone(),
                 cfg_lock_frontend.clone(),
                 notify_reload_frontend.clone(),
@@ -412,7 +436,7 @@ async fn privaxy_frontend(
     gm_storage: GmStorageStore,
     private_network_access: PrivateNetworkAccess,
     statistics: statistics::Statistics,
-    block_disable_ref: blocker::BlockingDisabledStore,
+    frontend_blocker: AdblockRequester,
     configuration_updater_tx: tokio::sync::mpsc::Sender<configuration::Configuration>,
     configuration_save_lock: Arc<tokio::sync::Mutex<()>>,
     notify_reload: Arc<tokio::sync::Notify>,
@@ -421,7 +445,7 @@ async fn privaxy_frontend(
     let frontend = web_gui::get_frontend(
         broadcast_tx.clone(),
         statistics.clone(),
-        &block_disable_ref,
+        &frontend_blocker,
         &configuration_updater_tx,
         &configuration_save_lock,
         &local_exclusion_store,
