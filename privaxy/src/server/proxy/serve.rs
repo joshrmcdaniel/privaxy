@@ -287,6 +287,22 @@ fn url_for_matching(uri: &Uri) -> String {
     }
 }
 
+/// Only accept a query change to the URL we matched. Keep the raw authority
+/// selected by the proxy (including an explicit default port and CONNECT pin).
+fn rewritten_query_url(uri: &Uri, matched: &str, rewritten: &str) -> Option<String> {
+    let (base, _) = matched.split_once('?')?;
+    let query = rewritten.strip_prefix(base)?;
+    if (!query.is_empty() && !query.starts_with('?')) || query.contains('#') {
+        return None;
+    }
+    Some(format!(
+        "{}://{}{}{query}",
+        uri.scheme_str()?,
+        uri.authority()?,
+        uri.path()
+    ))
+}
+
 #[allow(clippy::too_many_arguments)]
 pub(crate) async fn serve(
     adblock_requester: AdblockRequester,
@@ -396,8 +412,8 @@ pub(crate) async fn serve(
     let request_type = request_type_from_headers(req.headers());
 
     // Canonical URL (default port stripped) for all adblock-engine matching —
-    // see `url_for_matching`. The raw `uri` (which may carry `:443`) is still
-    // used for the actual outbound request below.
+    // see `url_for_matching`. All decisions use the original request, even
+    // when a $removeparam rule later changes the outbound query.
     let match_url = url_for_matching(&uri);
 
     // DNS-over-HTTPS policy is applied before adblock matching: a DoH endpoint
@@ -474,7 +490,11 @@ pub(crate) async fn serve(
             log::debug!("Redirecting DoH request to {}: {}", upstream, uri);
             doh::redirect_url(upstream, req.method(), &uri)
         }
-        _ => req.uri().to_string(),
+        _ => blocker_result
+            .rewritten_url
+            .as_deref()
+            .and_then(|url| rewritten_query_url(&uri, &match_url, url))
+            .unwrap_or_else(|| uri.to_string()),
     };
     // A configured resolver is a separate destination and must use its usual
     // DNS/TLS checks rather than inheriting this CONNECT session's IP pin.
@@ -1019,6 +1039,29 @@ mod tests {
         );
         // Missing path defaults to "/".
         assert_eq!(strip("https://example.com:443"), "https://example.com/");
+    }
+
+    #[test]
+    fn query_rewrites_cannot_change_the_selected_destination_or_path() {
+        let uri = "https://example.test:443/a?track=x&keep=1".parse().unwrap();
+        let apply = |new| rewritten_query_url(&uri, &url_for_matching(&uri), new);
+        assert_eq!(
+            apply("https://example.test/a?keep=1").as_deref(),
+            Some("https://example.test:443/a?keep=1")
+        );
+        assert_eq!(
+            apply("https://example.test/a").as_deref(),
+            Some("https://example.test:443/a")
+        );
+        for invalid in [
+            "http://example.test/a",
+            "https://other.test/a",
+            "https://example.test:444/a",
+            "https://example.test/abc?keep=1",
+            "https://example.test/a?keep=1#fragment",
+        ] {
+            assert!(apply(invalid).is_none(), "{invalid}");
+        }
     }
 
     #[test]

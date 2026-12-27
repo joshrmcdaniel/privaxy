@@ -35,6 +35,9 @@ use tokio::{
 };
 use tokio_rustls::{client::TlsStream, LazyConfigAcceptor, TlsConnector};
 
+#[path = "removeparam_tests.rs"]
+mod removeparam_tests;
+
 #[path = "response_tests.rs"]
 mod response_tests;
 
@@ -877,7 +880,8 @@ async fn invalid_upstream_certificates_are_rejected() {
                 "one.test",
             )
             .await;
-        tls.write_all(b"GET /socket HTTP/1.1\r\nHost: one.test\r\nConnection: Upgrade\r\nUpgrade: websocket\r\n\r\n").await.unwrap();
+        proxy.rules("*$removeparam=track,websocket").await;
+        tls.write_all(b"GET /socket?track=x&keep=y HTTP/1.1\r\nHost: one.test\r\nConnection: Upgrade\r\nUpgrade: websocket\r\n\r\n").await.unwrap();
         let response = timeout(TEST_TIMEOUT, read_headers(&mut tls))
             .await
             .unwrap()
@@ -902,7 +906,8 @@ async fn ip_connect_protocol_upgrades_keep_the_destination_and_verify_sni() {
             "upgrade.test",
         )
         .await;
-    tls.write_all(b"GET /socket HTTP/1.1\r\nHost: unrelated.invalid\r\nConnection: Upgrade\r\nUpgrade: websocket\r\n\r\n").await.unwrap();
+    proxy.rules("*$removeparam=track,websocket").await;
+    tls.write_all(b"GET /socket?track=x&keep=y HTTP/1.1\r\nHost: unrelated.invalid\r\nConnection: Upgrade\r\nUpgrade: websocket\r\n\r\n").await.unwrap();
     let response = timeout(TEST_TIMEOUT, read_headers(&mut tls))
         .await
         .unwrap()
@@ -917,6 +922,7 @@ async fn ip_connect_protocol_upgrades_keep_the_destination_and_verify_sni() {
     assert_eq!(&echo, b"ping");
     let (sni, request) = origin.request().await;
     assert_eq!(sni.as_deref(), Some("upgrade.test"));
+    assert!(request.starts_with(b"GET /socket?keep=y HTTP/1.1"));
     assert!(String::from_utf8(request)
         .unwrap()
         .contains(&format!("host: upgrade.test:{}", origin.addr.port())));
@@ -1180,6 +1186,8 @@ async fn connect_ip_pin_does_not_override_configured_doh_redirect_routing() {
         extra_hosts: vec![],
     };
     let proxy = Proxy::with_doh(LocalExclusionStore::new(vec![]), doh).await;
+    // A redirect uses the original DNS query even if the engine would remove it.
+    proxy.rules("*$removeparam=dns,other").await;
     let tls = proxy
         .connect(
             &destination.addr.to_string(),

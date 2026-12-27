@@ -120,6 +120,20 @@ warnings do not mean the whole list failed to load. Filter syntax and browser
 integration still differ from the uBO extension, so list compatibility does not
 guarantee identical results on every video site.
 
+### Removing query parameters
+
+`||example.test/api?$removeparam=track,xhr` removes every nonempty
+`track=value` pair from matching XHR requests. Keys are case sensitive and
+may contain ASCII letters, digits, underscores and hyphens. Bare keys and
+empty values stay in place. Without an explicit request type, the engine
+applies `$removeparam` to documents, subdocuments and XHR.
+
+Privaxy matches rules and records requests using the original URL. Blocks
+and local resource redirects take priority. For a forwarded request, Privaxy
+applies the engine's query change once, keeping the method, body, path and
+destination, including any CONNECT pin. A configured DNS-over-HTTPS redirect
+takes precedence and uses the original DNS request.
+
 ### Response body filters
 
 Privaxy can change an upstream response before it reaches the browser.
