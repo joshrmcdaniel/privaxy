@@ -2,7 +2,7 @@ use crate::{api, logs::LogStream};
 use gloo_net::http::Request;
 use serde::{Deserialize, Serialize};
 use wasm_bindgen_futures::spawn_local;
-use web_sys::{HtmlInputElement, HtmlSelectElement};
+use web_sys::{HtmlInputElement, HtmlSelectElement, HtmlTextAreaElement};
 use yew::prelude::*;
 use yew::{html, Component, Context, Html};
 
@@ -21,6 +21,10 @@ pub struct DebugConfig {
     pub scriptlet_console_logging: bool,
     #[serde(default = "default_log_level")]
     pub log_level: String,
+    #[serde(default)]
+    pub log_excluded_domains: Vec<String>,
+    #[serde(default)]
+    pub log_excluded_messages: Vec<String>,
 }
 
 impl Default for DebugConfig {
@@ -28,6 +32,8 @@ impl Default for DebugConfig {
         Self {
             scriptlet_console_logging: false,
             log_level: default_log_level(),
+            log_excluded_domains: Vec::new(),
+            log_excluded_messages: Vec::new(),
         }
     }
 }
@@ -37,6 +43,9 @@ pub enum Message {
     Loaded(DebugConfig),
     ToggleScriptletLogging(bool),
     SetLogLevel(String),
+    SetExcludedDomains(String),
+    SetExcludedMessages(String),
+    SaveExclusions,
     SaveSucceeded(DebugConfig),
     SaveFailed(String),
 }
@@ -44,6 +53,9 @@ pub enum Message {
 pub struct DebugSettingsPage {
     config: DebugConfig,
     remote: DebugConfig,
+    excluded_domains: String,
+    excluded_messages: String,
+    logs_generation: u64,
     loaded: bool,
     saving: bool,
     saved: bool,
@@ -60,6 +72,9 @@ impl Component for DebugSettingsPage {
         Self {
             config: DebugConfig::default(),
             remote: DebugConfig::default(),
+            excluded_domains: String::new(),
+            excluded_messages: String::new(),
+            logs_generation: 0,
             loaded: false,
             saving: false,
             saved: false,
@@ -83,6 +98,8 @@ impl Component for DebugSettingsPage {
                 true
             }
             Message::Loaded(config) => {
+                self.excluded_domains = config.log_excluded_domains.join("\n");
+                self.excluded_messages = config.log_excluded_messages.join("\n");
                 self.remote = config.clone();
                 self.config = config;
                 self.loaded = true;
@@ -109,11 +126,37 @@ impl Component for DebugSettingsPage {
                 self.persist(ctx);
                 true
             }
+            Message::SetExcludedDomains(value) => {
+                self.excluded_domains = value;
+                self.saved = false;
+                true
+            }
+            Message::SetExcludedMessages(value) => {
+                self.excluded_messages = value;
+                self.saved = false;
+                true
+            }
+            Message::SaveExclusions => {
+                if self.saving || !self.loaded || !self.exclusions_changed() {
+                    return false;
+                }
+                self.config.log_excluded_domains = exclusion_lines(&self.excluded_domains);
+                self.config.log_excluded_messages = exclusion_lines(&self.excluded_messages);
+                self.persist(ctx);
+                true
+            }
             Message::SaveSucceeded(config) => {
+                if self.remote.log_excluded_domains != config.log_excluded_domains
+                    || self.remote.log_excluded_messages != config.log_excluded_messages
+                {
+                    // Replay the filtered server backlog so previously visible
+                    // matches disappear after saving the exclusions.
+                    self.logs_generation += 1;
+                }
                 self.remote = config.clone();
                 self.config = config;
                 self.saving = false;
-                self.saved = true;
+                self.saved = !self.exclusions_changed();
                 self.error = None;
                 true
             }
@@ -212,7 +255,7 @@ impl Component for DebugSettingsPage {
                                             </option>
                                         }) }
                                     </select>
-                                    { status }
+                                    { status.clone() }
                                 </div>
                             </div>
                             <div class="settings-field-help">
@@ -223,16 +266,50 @@ impl Component for DebugSettingsPage {
                                 </p>
                             </div>
                         </div>
+                        <div class="settings-field">
+                            <label for="log-excluded-domains" class="block text-sm font-medium text-gray-700 mb-2">{"Ignore domains in logs"}</label>
+                            <textarea
+                                id="log-excluded-domains"
+                                rows="3"
+                                value={self.excluded_domains.clone()}
+                                oninput={ctx.link().callback(|e: InputEvent| Message::SetExcludedDomains(e.target_unchecked_into::<HtmlTextAreaElement>().value()))}
+                                placeholder={"example.com\n*.example.com"}
+                                class="w-full rounded-md border-gray-300 text-sm font-mono"
+                            />
+                            <p class="mt-2 text-sm text-gray-500">{"One hostname pattern per line, without a scheme, port, or path. Matches hostnames mentioned in log messages, ignoring case. Use example.com for that host and *.example.com for its subdomains; * and ? are wildcards."}</p>
+                        </div>
+                        <div class="settings-field">
+                            <label for="log-excluded-messages" class="block text-sm font-medium text-gray-700 mb-2">{"Ignore messages in logs"}</label>
+                            <textarea
+                                id="log-excluded-messages"
+                                rows="3"
+                                value={self.excluded_messages.clone()}
+                                oninput={ctx.link().callback(|e: InputEvent| Message::SetExcludedMessages(e.target_unchecked_into::<HtmlTextAreaElement>().value()))}
+                                placeholder="HTTP session inside CONNECT"
+                                class="w-full rounded-md border-gray-300 text-sm font-mono"
+                            />
+                            <p class="mt-2 text-sm text-gray-500">{"One piece of message text per line. Any message containing that text is omitted, ignoring case. Text is literal, not a regular expression."}</p>
+                        </div>
+                    </div>
+                    <p class="mt-3 text-sm text-gray-500">{"Exclusions apply to all log levels, including dependency logs, in both server output and Live logs. Saving applies them immediately, removes matching entries from the server's recent log buffer, and keeps the rules across restarts. Proxy filtering and statistics are unchanged; previously written log files are not edited."}</p>
+                    <div class="mt-4 flex items-center gap-3">
+                        <button type="button" disabled={self.saving || !self.exclusions_changed()} onclick={ctx.link().callback(|_| Message::SaveExclusions)} class="px-4 py-2 rounded-md bg-blue-600 text-white text-sm disabled:opacity-50">{"Save log exclusions"}</button>
+                        { status }
                     </div>
                 </fieldset>
 
-                <LogStream />
+                <LogStream key={self.logs_generation.to_string()} />
             </>
         }
     }
 }
 
 impl DebugSettingsPage {
+    fn exclusions_changed(&self) -> bool {
+        exclusion_lines(&self.excluded_domains) != self.remote.log_excluded_domains
+            || exclusion_lines(&self.excluded_messages) != self.remote.log_excluded_messages
+    }
+
     /// Persists the current config to the backend, reflecting save state via
     /// `SaveSucceeded`/`SaveFailed` messages.
     fn persist(&mut self, ctx: &Context<Self>) {
@@ -243,25 +320,22 @@ impl DebugSettingsPage {
         let config = self.config.clone();
         let link = ctx.link().clone();
         spawn_local(async move {
-            let body = serde_json::to_string(&config).unwrap();
-            match Request::put("/api/settings/debug")
-                .header("Content-Type", "application/json")
-                .body(body)
-                .unwrap()
-                .send()
-                .await
-            {
-                Ok(response) if response.ok() => {
+            match api::send_json(Request::put("/api/settings/debug"), &config).await {
+                Ok(()) => {
                     link.send_message(Message::SaveSucceeded(config));
                 }
-                Ok(response) => {
-                    link.send_message(Message::SaveFailed(format!(
-                        "Failed to save (HTTP {})",
-                        response.status()
-                    )));
+                Err(err) => {
+                    link.send_message(Message::SaveFailed(format!("Failed to save: {err}")))
                 }
-                Err(err) => link.send_message(Message::SaveFailed(format!("{err}"))),
             }
         });
     }
+}
+
+fn exclusion_lines(text: &str) -> Vec<String> {
+    text.lines()
+        .map(str::trim)
+        .filter(|line| !line.is_empty())
+        .map(str::to_string)
+        .collect()
 }

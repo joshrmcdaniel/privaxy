@@ -14,6 +14,9 @@ pub(super) async fn logs(websocket: WebSocket, log_handle: LogHandle) {
     // Prime the client with recently retained records so the view isn't empty
     // until the next record is emitted.
     for entry in log_handle.backlog_snapshot() {
+        if log_handle.is_excluded(&entry) {
+            continue;
+        }
         let message = Message::text(serde_json::to_string(&entry).unwrap());
 
         if tx.send(message).await.is_err() {
@@ -24,6 +27,9 @@ pub(super) async fn logs(websocket: WebSocket, log_handle: LogHandle) {
     loop {
         match receiver.recv().await {
             Ok(entry) => {
+                if log_handle.is_excluded(&entry) {
+                    continue;
+                }
                 let message = Message::text(serde_json::to_string(&entry).unwrap());
 
                 if tx.send(message).await.is_err() {

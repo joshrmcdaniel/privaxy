@@ -37,6 +37,12 @@ async fn put_debug_settings(
     notify_reload: Arc<Notify>,
     log_handle: LogHandle,
 ) -> Result<Box<dyn warp::Reply>, Infallible> {
+    if let Err(message) = debug_settings.validate() {
+        return Ok(crate::web_gui::json_status(
+            http::StatusCode::UNPROCESSABLE_ENTITY,
+            &message,
+        ));
+    }
     let guard = configuration_save_lock.lock().await;
     let mut configuration = match Configuration::read_from_home().await {
         Ok(configuration) => configuration,
@@ -46,7 +52,7 @@ async fn put_debug_settings(
         }
     };
 
-    // The log level is applied live below, but the proxy only reads
+    // Logging preferences are applied live below, but the proxy only reads
     // `scriptlet_console_logging` when it (re)starts, so only that toggle
     // warrants the disruptive reload.
     let scriptlet_logging_changed =
@@ -59,21 +65,22 @@ async fn put_debug_settings(
         drop(guard);
         return Ok(Box::new(get_error_response(err)));
     }
-    configuration_updater_sender
-        .send(configuration.clone())
-        .await
-        .unwrap();
-    drop(guard);
-
-    // Apply the log level immediately rather than waiting for the next
-    // process restart; verbosity is governed by the live atomic in LogHandle.
-    log_handle.set_level(configuration.debug.log_level.to_level_filter());
+    // Keep application under the save lock so a concurrent save or SIGHUP
+    // cannot apply stale preferences after this update.
+    log_handle
+        .configure(&configuration.debug)
+        .expect("debug settings were validated before saving");
 
     // Avoid bouncing the proxy/frontend (and dropping live connections) for a
-    // log-level-only change, which already took effect above.
+    // logging-only change, which already took effect above.
     if scriptlet_logging_changed {
+        configuration_updater_sender
+            .send(configuration)
+            .await
+            .unwrap();
         notify_reload.notify_waiters();
     }
+    drop(guard);
 
     Ok(Box::new(
         Response::builder()

@@ -173,9 +173,11 @@ pub async fn start_privaxy() -> PrivaxyServer {
         }
     };
 
-    // Apply the persisted application log level now that configuration is
-    // available; the web UI can change it on the fly afterwards.
-    log_handle.set_level(configuration.debug.log_level.to_level_filter());
+    // Apply persisted logging preferences before starting any workers.
+    if let Err(error) = log_handle.configure(&configuration.debug) {
+        eprintln!("Unable to apply debug settings: {error}");
+        std::process::exit(1);
+    }
 
     let local_exclusion_store = LocalExclusionStore::from_configuration(&configuration);
     let local_exclusion_store_clone = local_exclusion_store.clone();
@@ -343,10 +345,14 @@ pub async fn start_privaxy() -> PrivaxyServer {
             local_exclusion_store.replace_configuration(&cfg);
             {
                 // Serialize this re-read/apply with the settings API. A reload
-                // must not restore a stale privacy policy over a concurrent save.
+                // must not restore stale statistics or logging preferences
+                // over a concurrent save.
                 let _guard = cfg_lock_backend.lock().await;
                 match configuration::Configuration::read_from_home().await {
                     Ok(current) => {
+                        if let Err(error) = log_handle.configure(&current.debug) {
+                            log::error!("Could not apply debug settings: {error}");
+                        }
                         if let Err(error) = statistics.configure_history(current.statistics).await {
                             log::error!("Could not apply statistics settings: {error}");
                         }
