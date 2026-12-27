@@ -4,7 +4,7 @@ use std::time::Duration;
 use url::Url;
 
 use super::super::{ConfigurationError, ConfigurationResult};
-use super::{validate_filter_content_type, validate_filter_rules, Filter};
+use super::{validate_filter_content_type, validated_filter, Filter};
 use crate::filter_list::{is_trusted_source, preprocess_for_download};
 
 const MAX_FILES: usize = 64;
@@ -152,8 +152,7 @@ pub(super) async fn get_filter(
         bytes: 0,
     };
     let content = download.load(&filter.url).await?;
-    validate_filter_rules(filter, &content)?;
-    Ok(content)
+    validated_filter(filter, content).await
 }
 
 #[cfg(test)]

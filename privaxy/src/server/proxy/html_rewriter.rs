@@ -2,7 +2,7 @@ use super::gm::storage::GmStorageStore;
 use super::BodySender;
 use crate::configuration::CompiledUserScript;
 use crate::{
-    blocker::{AdblockRequester, CosmeticBlockerResult},
+    blocker::{CosmeticBlockerResult, FilterSnapshot},
     statistics::Statistics,
 };
 use bytes::Bytes;
@@ -29,7 +29,7 @@ struct AdblockProperties {
 }
 
 pub struct Rewriter {
-    adblock_requester: AdblockRequester,
+    adblock_requester: FilterSnapshot,
     receiver: mpsc::Receiver<Result<Bytes, std::io::Error>>,
     body_sender: BodySender,
     statistics: Statistics,
@@ -149,7 +149,7 @@ fn inline_script_tag(source: &str, csp_nonce: &str) -> String {
 impl Rewriter {
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn new(
-        adblock_requester: AdblockRequester,
+        adblock_requester: FilterSnapshot,
         receiver: mpsc::Receiver<Result<Bytes, std::io::Error>>,
         body_sender: BodySender,
         statistics: Statistics,
@@ -600,7 +600,7 @@ impl Rewriter {
     async fn write_body(
         mut receiver: mpsc::Receiver<RewrittenChunk>,
         body_sender: BodySender,
-        adblock_requester: AdblockRequester,
+        adblock_requester: FilterSnapshot,
         statistics: Statistics,
         csp_nonce: String,
         url_hidden_selectors: Vec<String>,
@@ -694,8 +694,10 @@ mod tests {
 
         let statistics = Statistics::new();
         for expected in 1..=2 {
-            let requester =
-                AdblockRequester::new(BlockingDisabledStore(Arc::new(RwLock::new(false))));
+            let requester = crate::blocker::AdblockRequester::new(BlockingDisabledStore(Arc::new(
+                RwLock::new(false),
+            )))
+            .snapshot();
             let mut cosmetics = requester
                 .get_cosmetic_response("https://example.test/".into())
                 .await;
@@ -743,8 +745,10 @@ mod tests {
     #[tokio::test]
     async fn upstream_errors_abort_html_without_appending_a_completed_document() {
         for fails in [false, true] {
-            let requester =
-                AdblockRequester::new(BlockingDisabledStore(Arc::new(RwLock::new(false))));
+            let requester = crate::blocker::AdblockRequester::new(BlockingDisabledStore(Arc::new(
+                RwLock::new(false),
+            )))
+            .snapshot();
             let cosmetics = requester
                 .get_cosmetic_response("https://example.com/".into())
                 .await;

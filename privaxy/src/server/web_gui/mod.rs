@@ -1,3 +1,5 @@
+use crate::blocker::{AdblockRequester, BlockingDisabledStore};
+use crate::configuration::Configuration;
 use crate::configuration::FilterFailureStore;
 use crate::logging::LogHandle;
 use crate::proxy::exclusions::LocalExclusionStore;
@@ -6,7 +8,6 @@ use crate::proxy::tls_failures::TlsFailureStore;
 use crate::proxy::userscripts::{PrivateNetworkAccess, UserScriptStore};
 use crate::statistics::Statistics;
 use crate::WEBAPP_FRONTEND_DIR;
-use crate::{blocker::BlockingDisabledStore, configuration::Configuration};
 use serde::Serialize;
 use std::sync::Arc;
 use tokio::sync::Notify;
@@ -41,7 +42,7 @@ pub(crate) struct ApiError {
 pub(crate) fn get_frontend(
     events_sender: broadcast::Sender<events::Event>,
     statistics: Statistics,
-    blocking_disabled_store: &BlockingDisabledStore,
+    blocker: &AdblockRequester,
     configuration_updater_sender: &Sender<Configuration>,
     configuration_save_lock: &Arc<tokio::sync::Mutex<()>>,
     local_exclusions_store: &LocalExclusionStore,
@@ -69,7 +70,7 @@ pub(crate) fn get_frontend(
     let api_routes = create_api_routes(
         events_sender,
         statistics,
-        blocking_disabled_store,
+        blocker,
         configuration_updater_sender,
         configuration_save_lock,
         local_exclusions_store,
@@ -125,7 +126,7 @@ fn create_static_routes() -> BoxedFilter<(impl warp::Reply,)> {
 fn create_api_routes(
     events_sender: broadcast::Sender<events::Event>,
     statistics: Statistics,
-    blocking_disabled_store: &BlockingDisabledStore,
+    blocker: &AdblockRequester,
     configuration_updater_sender: &Sender<Configuration>,
     configuration_save_lock: &Arc<tokio::sync::Mutex<()>>,
     local_exclusions_store: &LocalExclusionStore,
@@ -205,6 +206,7 @@ fn create_api_routes(
                 configuration_save_lock.clone(),
                 http_client.clone(),
                 filter_failure_store.clone(),
+                blocker.clone(),
             ));
 
     let custom_filters_route =
@@ -245,7 +247,7 @@ fn create_api_routes(
     let blocking_enabled_route = warp::path("blocking-enabled")
         .and(require_auth.clone())
         .and(blocking_enabled::create_routes(
-            blocking_disabled_store.clone(),
+            blocker.blocking_disabled_store(),
         ));
 
     let tls_failures_route =

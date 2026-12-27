@@ -105,7 +105,7 @@ impl Statistics {
 
     pub(crate) fn for_response(&self) -> Self {
         Self {
-            response_modified: Some(Arc::new(AtomicBool::new(false))),
+            response_modified: Some(self.response_modified.clone().unwrap_or_default()),
             ..self.clone()
         }
     }

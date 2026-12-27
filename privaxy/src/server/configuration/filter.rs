@@ -6,7 +6,7 @@ use std::path::{Path, PathBuf};
 use tokio::fs;
 use url::Url;
 
-use crate::filter_list::{is_trusted_source, preprocess, FilterList};
+use crate::filter_list::{is_trusted_source, parse_options, preprocess, FilterList};
 
 mod download;
 
@@ -401,12 +401,10 @@ impl Filter {
             Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(None),
             Err(err) => return Err(err.into()),
         };
-        let contents = std::str::from_utf8(&bytes)
-            .map_err(super::ConfigurationError::from)
-            .and_then(|contents| {
-                validate_filter_rules(self, contents)?;
-                Ok(contents.to_owned())
-            });
+        let contents = match String::from_utf8(bytes) {
+            Ok(contents) => validated_filter(self, contents).await,
+            Err(err) => Err(err.utf8_error().into()),
+        };
         match contents {
             Ok(contents) => Ok(Some(contents)),
             Err(err) => {
@@ -514,6 +512,18 @@ fn validate_filter_content_type(
     )))
 }
 
+// Validation of a response-only list can itself compile regular expressions.
+// Keep this off request workers for both downloads and cache hits.
+async fn validated_filter(filter: &Filter, contents: String) -> super::ConfigurationResult<String> {
+    let filter = filter.clone();
+    tokio::task::spawn_blocking(move || {
+        validate_filter_rules(&filter, &contents)?;
+        Ok(contents)
+    })
+    .await
+    .map_err(std::io::Error::other)?
+}
+
 /// Verifies at least one rule is present.
 fn validate_filter_rules(filter: &Filter, contents: &str) -> super::ConfigurationResult<()> {
     preprocess(contents).map_err(|error| {
@@ -521,12 +531,27 @@ fn validate_filter_rules(filter: &Filter, contents: &str) -> super::Configuratio
     })?;
     // Validation also runs on cache hits. Stop at the first usable rule rather
     // than parsing every list twice before building the blocking engine.
+    let options = parse_options(is_trusted_source(&filter.url));
+    let mut response_error = None;
     let has_rule = contents.lines().any(|line| {
-        adblock::lists::parse_filter(line, false, adblock::lists::ParseOptions::default()).is_ok()
+        let line = line.trim().trim_start_matches('\u{feff}');
+        match adblock::lists::parse_filter(line, false, options) {
+            Ok(_) => true,
+            Err(adblock::lists::FilterParseError::Network(
+                adblock::filters::network::NetworkFilterError::Response(reason),
+            )) => {
+                response_error = Some(reason);
+                false
+            }
+            Err(_) => false,
+        }
     });
     if !has_rule {
+        let reason = response_error
+            .map(|e| format!(" ({e})"))
+            .unwrap_or_default();
         return Err(super::ConfigurationError::FilterValidationError(format!(
-            "Filter '{}' contains no parseable filter rules",
+            "Filter '{}' contains no parseable filter rules{reason}",
             filter.title
         )));
     }
@@ -695,6 +720,28 @@ mod tests {
         let mut empty = Vec::new();
         assert!(!migrate_ublock_sources(&mut empty));
         assert!(empty.is_empty());
+    }
+
+    #[test]
+    fn subscriptions_can_contain_only_response_filters() {
+        let ordinary = cached_filter();
+        let trusted = subscription(
+            "https://raw.githubusercontent.com/uBlockOrigin/uAssets/master/filters/filters.txt",
+            true,
+        );
+        let replace = r#"||example.test/api?$replace=/"adSlots"/"no_ads"/"#;
+        assert!(
+            validate_filter_rules(&ordinary, "||example.test/api?$jsonprune=$..[adSlots]").is_ok()
+        );
+        assert!(validate_filter_rules(&trusted, replace).is_ok());
+        assert!(validate_filter_rules(&ordinary, replace)
+            .unwrap_err()
+            .to_string()
+            .contains("trusted"));
+        assert!(validate_filter_rules(&trusted, "*$replace=/bad/good/q")
+            .unwrap_err()
+            .to_string()
+            .contains("flag"));
     }
 
     #[test]

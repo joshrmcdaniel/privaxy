@@ -64,7 +64,7 @@ hyper-util = { version = "0.1.21", features = [
 ] }
 http-body-util = "0.1.5"
 tokio = { version = "1.54.1", features = ["full"] }
-serde_json = "1.0.154"
+serde_json = { version = "1.0.154", features = ["raw_value"] }
 semver = "1.0.28"
 toml = "1.2.1"
 serde = { version = "1.0.229", features = ["derive"] }
@@ -77,7 +77,7 @@ socket2 = "0.6.5"
 # engine is Send + Sync, which lets requests share one engine directly instead
 # of funneling through a dedicated blocker thread. Restate the other defaults
 # and enable debug metadata for per-list rule rejection diagnostics.
-adblock = { version = "0.13.5", default-features = false, features = [
+adblock = { version = "=0.14.0", default-features = false, features = [
   "embedded-domain-resolver",
   "full-regex-handling",
   "debug-info", # Per-list parse diagnostics.
@@ -118,7 +118,7 @@ lol_html = "3.0.3"
 thiserror = "2.0.21"
 url = "2.5.8"
 futures = "0.3.34"
-async-compression = { version = "0.4.52", features = ["futures-io", "gzip"] }
+async-compression = { version = "0.4.52", features = ["futures-io", "tokio", "gzip", "brotli", "zlib"] }
 reqwest = { version = "0.13.5", default-features = false, features = [
   "charset",
   "http2",

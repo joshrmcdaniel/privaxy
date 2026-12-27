@@ -1,4 +1,5 @@
 use super::get_error_response;
+use crate::blocker::AdblockRequester;
 use crate::configuration::{
     calc_filter_filename, Configuration, ConfigurationError, DefaultFilters, Filter,
     FilterFailureEntry, FilterFailureStore, FilterGroup,
@@ -465,13 +466,35 @@ async fn refresh_filters(
     }
 }
 
+#[derive(Serialize)]
+struct FilterStatus {
+    response_rule_limit: usize,
+    disabled_response_modifiers: Vec<&'static str>,
+}
+
 pub(super) fn create_routes(
     configuration_updater_sender: Sender<Configuration>,
     configuration_save_lock: Arc<tokio::sync::Mutex<()>>,
     http_client: reqwest::Client,
     filter_failure_store: FilterFailureStore,
+    blocker: AdblockRequester,
 ) -> BoxedFilter<(impl warp::Reply,)> {
     // Authentication is applied to every child of /api/filters by mod.rs.
+    let status_route = warp::path("status")
+        .and(warp::path::end())
+        .and(warp::get())
+        .map(move || {
+            let status = FilterStatus {
+                response_rule_limit: adblock::filters::response::MAX_RESPONSE_RULES,
+                disabled_response_modifiers: blocker.disabled_response_modifiers(),
+            };
+            warp::reply::with_header(
+                warp::reply::json(&status),
+                http::header::CACHE_CONTROL,
+                "no-store",
+            )
+        });
+
     let refresh_route = warp::path("refresh")
         .and(warp::path::end())
         .and(warp::post())
@@ -492,7 +515,8 @@ pub(super) fn create_routes(
         .and(super::with_arc(filter_failure_store.clone()))
         .and_then(self::get_filter_failures);
 
-    refresh_route
+    status_route
+        .or(refresh_route)
         .or(failures_route)
         .or(warp::path::end()
             .and(warp::get())
