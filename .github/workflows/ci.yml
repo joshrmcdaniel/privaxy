@@ -12,8 +12,8 @@ on:
       - main
       - develop
   schedule:
-    # Refresh the runtime base for latest each Monday at 05:17 UTC.
-    - cron: '17 5 * * 1'
+    # Refresh the runtime base for latest each Monday at 12:00 UTC.
+    - cron: '0 12 * * 1'
 
 concurrency:
   group: ${{ github.workflow }}-${{ github.ref }}
@@ -25,6 +25,7 @@ permissions:
 env:
   # cargo-generate-rpm 0.21.0 has prebuilts for both x86_64 and aarch64.
   PACKAGING_TOOLS: cargo-deb@3.8.0,cargo-generate-rpm@0.21.0
+  AUDITABLE: cargo-auditable@0.7.8
 
 jobs:
   cargo_audit:
@@ -189,6 +190,9 @@ jobs:
           context: .
           file: ./Dockerfile
           pull: true
+          # BuildKit attaches SPDX to each platform pushed to GHCR. The local
+          # Docker archives used for pull requests cannot store attestations.
+          sbom: ${{ needs.image_meta.outputs.image_tag != '' }}
           platforms: ${{ matrix.platform }}
           build-args: |
             BUILD_MODE=prebuilt
@@ -234,6 +238,31 @@ jobs:
             echo "::error::Trivy found $fixed high or critical vulnerabilities with fixes available."
             exit 1
           fi
+
+      - name: Verify and extract the image SBOM before tagging
+        if: needs.image_meta.outputs.image_tag != ''
+        env:
+          IMAGE_NAME: ${{ needs.image_meta.outputs.image_name }}
+          DIGEST: ${{ steps.build.outputs.digest }}
+          PLATFORM: ${{ matrix.platform }}
+          VERSION: ${{ needs.image_meta.outputs.package_version }}
+        run: |
+          report="$RUNNER_TEMP/privaxy-$VERSION-image-${PLATFORM#linux/}.spdx.json"
+          docker buildx imagetools inspect "$IMAGE_NAME@$DIGEST" --format '{{ json .SBOM }}' |
+            jq -e --arg platform "$PLATFORM" --arg crate "pkg:cargo/privaxy@$VERSION" '
+              (.[$platform].SPDX // .SPDX)
+              | if any(.packages[]?.externalRefs[]?; .referenceLocator == $crate)
+                then . else error("Image SBOM for \($platform) is missing \($crate)") end
+            ' > "$report"
+
+      - name: Save the image SBOM for the GitHub release
+        if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
+        uses: actions/upload-artifact@v4
+        with:
+          name: privaxy-sbom-${{ matrix.cache_scope }}
+          path: ${{ runner.temp }}/privaxy-*-image-*.spdx.json
+          if-no-files-found: error
+          retention-days: 1
 
       - name: Export digest
         if: needs.image_meta.outputs.image_tag != ''
@@ -417,11 +446,16 @@ jobs:
           name: scriptlets-resources
           path: privaxy/prebuilt
 
-      - name: Build server
+      - name: Install cargo-auditable
+        uses: taiki-e/install-action@72c3ce8c13229c05980c8b8d810f42bc12148908 # v2.91.12
+        with:
+          tool: ${{ env.AUDITABLE }}
+
+      - name: Build server with embedded Rust dependency metadata
         env:
           CC_x86_64_unknown_linux_musl: musl-gcc
           CC_aarch64_unknown_linux_musl: musl-gcc
-        run: cargo build --locked --release --target "$RUST_TARGET" --bin privaxy --target-dir target
+        run: cargo auditable build --locked --release --target "$RUST_TARGET" --bin privaxy --target-dir target
 
       - name: Install packaging tools
         if: env.BUILD_PACKAGES == 'true'
@@ -505,8 +539,19 @@ jobs:
           name: scriptlets-resources
           path: privaxy/prebuilt
 
-      - name: Build server
-        run: cross build --locked --release --target ${{ matrix.target }} --bin privaxy --target-dir target
+      - name: Install cargo-auditable
+        uses: taiki-e/install-action@72c3ce8c13229c05980c8b8d810f42bc12148908 # v2.91.12
+        with:
+          tool: ${{ env.AUDITABLE }}
+
+      - name: Cross-compile with embedded Rust dependency metadata
+        # Have cargo-auditable invoke cross and make its compiler wrapper
+        # available at the same path inside the cross container.
+        env:
+          CARGO: cross
+          CROSS_BUILD_ENV_VOLUMES: RUSTC_WORKSPACE_WRAPPER
+          CROSS_BUILD_ENV_PASSTHROUGH: RUSTC_WORKSPACE_WRAPPER
+        run: cargo-auditable auditable build --locked --release --target ${{ matrix.target }} --bin privaxy --target-dir target
 
       - name: Install packaging tools
         if: ${{ endsWith(matrix.target, '-linux-gnu') }}
@@ -550,7 +595,7 @@ jobs:
     permissions:
       contents: write
     steps:
-      - name: Checkout release notes
+      - name: Checkout release notes and SBOM script
         uses: actions/checkout@v6
 
       - name: Download all artifacts
@@ -571,6 +616,20 @@ jobs:
           done
           find ./artifacts -name '*.deb' -exec cp {} ./release-assets/ \;
           find ./artifacts -name '*.rpm' -exec cp {} ./release-assets/ \;
+          find ./artifacts -name '*.spdx.json' -exec cp {} ./release-assets/ \;
+
+      - name: Install Syft
+        uses: taiki-e/install-action@72c3ce8c13229c05980c8b8d810f42bc12148908 # v2.91.12
+        with:
+          tool: syft@1.58.0
+
+      - name: Install bsdtar for RPM extraction
+        run: sudo apt-get update && sudo apt-get install -y libarchive-tools
+
+      - name: Generate SPDX SBOMs for release binaries and packages
+        env:
+          PKG_VERSION: ${{ needs.image_meta.outputs.package_version }}
+        run: bash .github/scripts/release-sboms.sh ./release-assets "$PKG_VERSION"
 
       - name: Create release
         uses: softprops/action-gh-release@v2

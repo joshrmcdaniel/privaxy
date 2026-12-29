@@ -268,7 +268,8 @@ describe how to run the separate engine tests.
 
 ## Installation
 
-You can either utilize the docker image, binary, or the deb avaiable in releases.
+Install Privaxy using Docker or download a binary, Debian package, or RPM
+from [GitHub Releases](https://github.com/joshrmcdaniel/privaxy/releases).
 
 ### Debian/Ubuntu
 
