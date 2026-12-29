@@ -66,7 +66,7 @@ pub(crate) struct UpstreamClients {
 
 impl UpstreamClients {
     pub fn new(http: reqwest::Client) -> std::io::Result<Self> {
-        let tls = rustls::ClientConfig::builder()
+        let tls = crate::tls::client_builder()
             .with_native_roots()?
             .with_no_client_auth();
         let proxy_http = proxy_client_builder()
@@ -129,7 +129,7 @@ impl UpstreamClients {
         for root in roots {
             store.add(root.clone().into_owned()).unwrap();
         }
-        let tls = rustls::ClientConfig::builder()
+        let tls = crate::tls::client_builder()
             .with_root_certificates(store)
             .with_no_client_auth();
         let roots: Vec<_> = roots

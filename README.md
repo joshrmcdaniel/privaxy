@@ -268,7 +268,8 @@ describe how to run the separate engine tests.
 
 ## Installation
 
-You can either utilize the docker image, binary, or the deb avaiable in releases.
+Install Privaxy using Docker or download a binary, Debian package, or RPM
+from [GitHub Releases](https://github.com/joshrmcdaniel/privaxy/releases).
 
 ### Debian/Ubuntu
 
@@ -296,6 +297,8 @@ docker run -d --name privaxy --restart unless-stopped \
 - `latest` is mapped to the main branch
 - `<version>` maps to official releases
 - `<sha>` maps to a specific commit
+
+> `latest` and `dev` are rebuilt weekly
 
 ### From source
 
@@ -341,12 +344,13 @@ services:
         max-file: "3"
 ```
 
-Tags:
+This example uses [`latest`](#docker). To pick up a rebuilt image, pull it and
+recreate the service.
 
-- `dev` is mapped to the develop branch
-- `latest` is mapped to the main branch
-- `<version>` maps to official releases
-- `<sha>` maps to a specific commit
+```sh
+docker compose pull privaxy
+docker compose up -d privaxy
+```
 
 ## Setup
 

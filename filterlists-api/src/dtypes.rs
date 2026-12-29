@@ -248,6 +248,9 @@ pub enum FilterListError {
     #[cfg(feature = "reqwest")]
     #[error("Reqwest error: {0}")]
     RequestError(#[from] reqwest::Error),
+    #[cfg(feature = "reqwasm")]
+    #[error("Request error: {0}")]
+    WasmRequestError(#[from] gloo_net::Error),
     #[error("Serialization error: {0}")]
     SerializationError(#[from] serde_json::Error),
     #[error("Unknown error: {0}")]

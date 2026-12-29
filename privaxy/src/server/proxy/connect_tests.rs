@@ -53,7 +53,7 @@ struct Pki {
 fn pki() -> &'static Pki {
     static PKI: OnceLock<Pki> = OnceLock::new();
     PKI.get_or_init(|| {
-        let _ = rustls::crypto::ring::default_provider().install_default();
+        crate::install_tls_provider();
         Pki {
             proxy: crate::ca::make_ca_certificate(),
             upstream: crate::ca::make_ca_certificate(),
@@ -113,7 +113,7 @@ fn origin_config(host: &str, trusted: bool, expired: bool) -> Arc<ServerConfig> 
     cert.append_extension(san.build(&cert.x509v3_context(Some(ca), None)).unwrap())
         .unwrap();
     cert.sign(key, MessageDigest::sha256()).unwrap();
-    let config = ServerConfig::builder()
+    let config = crate::tls::server_builder()
         .with_no_client_auth()
         .with_single_cert(
             vec![der(&cert.build()), der(ca)],
@@ -132,7 +132,7 @@ fn client_config(proxy: bool, sni: bool) -> Arc<ClientConfig> {
             &pki().upstream.0
         }))
         .unwrap();
-    let mut config = ClientConfig::builder()
+    let mut config = crate::tls::client_builder()
         .with_root_certificates(roots)
         .with_no_client_auth();
     // Disabling SNI does not disable certificate hostname/IP verification.

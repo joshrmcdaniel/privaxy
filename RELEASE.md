@@ -1,73 +1,54 @@
-# v0.8.1
+# v0.8.2
 
-Privaxy v0.8.1 improves uBlock Origin filter-list compatibility, adds optional
-persistent statistics, and fixes HTTP/2 failures and page-loading delays.
+Privaxy can now remove ad data from a response while keeping the content you
+want. This release also fixes tracking parameter removal and lets you hide
+repetitive log messages.
 
-## Highlights
+## Remove ads from page data
 
-- **Updated uBlock Origin filtering.** Use the combined official CDN lists for
-  Ads, Badware risks, Privacy, Quick fixes, and Unbreak. Bundled scriptlets are
-  updated to uBO 1.76.2, including newer JSON-edit and video-response hooks,
-  shared helpers, and trusted-scriptlet permissions.
-- **Conditional rules and sub-lists.** Evaluate nested filter-list conditions
-  and download active relative `!#include` files. This fixes updates for EasyList
-  Cookie and Fanboy's Annoyance and loads their uBO-specific rules. Failed
-  sub-list downloads preserve the previous complete cache. Logs now show how
-  many rules loaded and why individual rules were rejected.
-- **Persistent statistics on the Dashboard.** Optional history provides time
-  ranges, trends, top domains and clients, and paginated requests. Settings
-  control privacy, retention, storage limits, exclusions, and clearing history.
-  With persistence off or Anonymous mode selected, the Dashboard retains its
-  original live layout. Old `/history` bookmarks redirect to the Dashboard.
-  Request history shows paths separately from domains, truncating long values
-  with the full path available on hover. Paths are stored without the first `/`,
-  which is restored in the UI. Domains, endpoints, and clients are stored once
-  and shared across request records to reduce repeated data. Assign friendly
-  client names or exclude client IPs from statistics and the live Requests log
-  in Statistics settings; excluded clients still receive normal filtering.
-- **More reliable live views and settings.** Dashboard statistics, Requests,
-  and logs show connection status and reconnect automatically. Settings retain
-  unsaved edits after errors, report save results accurately, and fit smaller
-  screens more comfortably.
-- **Version and update status.** The footer links the running Privaxy version
-  to the project and automatically shows an update link when a newer stable
-  release is detected.
+Some sites send articles and ads together. A `$jsonprune` rule can remove a
+field like `adSlots` from the site's JSON response and leave the articles
+intact. A `$replace` rule can change specific text before it reaches your
+browser.
 
-## Reliability and performance
+Any filter list can use `$jsonprune`. Only trusted uBlock Origin lists and
+rules you add under **Settings → Custom filters** can use `$replace`.
+Privaxy skips these edits if the response exceeds 1 MiB or processing takes
+too long. See the [filter examples](https://github.com/joshrmcdaniel/privaxy/blob/v0.8.2/README.md#response-body-filters)
+for supported formats and limits.
 
-- Larger HTTP/2 header limits fix 502 protocol errors on responses with large
-  CSP or Set-Cookie headers. Intercepted TLS connections advertise HTTP/2 so
-  browsers can multiplex requests; adaptive flow control and TCP_NODELAY reduce
-  delays. Known-empty requests can recover from retryable HTTP/2 failures.
-- IP-address CONNECT requests use TLS ClientHello SNI for certificates,
-  hostname policy, and upstream TLS verification while retaining the original
-  destination IP. Protocol detection and TLS handshakes have bounded timeouts.
-  CONNECT traffic to port 853 tunnels DNS-over-TLS without interception.
-- Proxy error pages and logs include underlying DNS, TLS, socket, and HTTP/2
-  failure causes. HTML modification counts no longer double-count a response
-  that receives both scripts and cosmetic styles.
-- CI validates release tags against the package version, avoids stale package
-  assets, improves build caches, and keeps pull-request Docker checks separate
-  from image publishing.
+If you see **Response filter limit exceeded**, Privaxy has paused the named
+filter type across all sites. Follow the links in the warning to reduce the
+total for that type to 256 distinct rules or fewer, including exceptions.
+Privaxy re-enables that filter type when the updated rules load.
 
-## Upgrading and compatibility
+## Hide repetitive log messages
 
-- Existing configurations remain supported. Persistent statistics stay off
-  until enabled in Settings. Endpoints follow domain privacy settings; query
-  strings, URL credentials, headers, and bodies are never saved in statistics.
-  Existing history migrates to statistics storage version 3 when opened;
-  earlier builds that only support versions 1 or 2 cannot read the upgraded
-  database. Client names stay in configuration when saved history is cleared.
-- Legacy subscriptions for the five updated uBO lists migrate automatically
-  while preserving enabled states. An existing CDN subscription takes
-  precedence over its old source-list duplicate. Refresh enabled lists and
-  reload open pages after upgrading to use the latest rules and scriptlets.
-- Filter syntax and browser integration still differ from the uBO extension.
-  Unsupported-rule warnings describe individual skipped rules, not failed
-  subscription downloads, and this update does not guarantee identical video
-  ad blocking on every site.
-- To pin this release in Docker, use `ghcr.io/joshrmcdaniel/privaxy:0.8.1`.
+Open **Settings → Debug** and enter a hostname pattern such as
+`*.example.com` or a recurring phrase from a log message, one per line.
+Choose **Save log exclusions** to remove matches from recent logs and
+suppress them in Live logs and server output. Exclusions survive restarts.
+They leave site filtering, statistics, and existing log files unchanged.
 
-See the [full changelog](https://github.com/joshrmcdaniel/privaxy/blob/v0.8.1/CHANGELOG.md)
-and [setup documentation](https://github.com/joshrmcdaniel/privaxy/blob/v0.8.1/README.md#setup)
-for details.
+## Fixes
+
+- **Cleaner links.** Privaxy now removes tracking parameters matched by
+  `$removeparam` before sending the request to the site. For example, a rule
+  targeting `track` turns `/search?q=coffee&track=123` into `/search?q=coffee`.
+- **More reliable filtering.** Rules and exceptions can now distinguish
+  between requests such as `GET` and `POST`. Filtering stays active even if
+  the browser sends an invalid referring address. Each request uses one
+  consistent set of rules during a filter list refresh.
+- **Accurate statistics.** The Dashboard counts a modified response once,
+  even when Privaxy both edits its contents and adds scripts or styles.
+
+## Upgrading
+
+- Your existing settings and password continue to work. To get the latest
+  rules, open **Settings → Filters**, choose **Refresh enabled lists**, and
+  reload any open pages.
+- To manage Privaxy, use Safari 16.4+, Chrome 111+, or Firefox 128+.
+  Other browsers can still send traffic through the proxy.
+- To pin this version in Docker, use `ghcr.io/joshrmcdaniel/privaxy:0.8.2`.
+
+[Full changelog](https://github.com/joshrmcdaniel/privaxy/blob/v0.8.2/CHANGELOG.md) · [Setup guide](https://github.com/joshrmcdaniel/privaxy/blob/v0.8.2/README.md#setup)
