@@ -20,16 +20,16 @@ macro_rules! if_reqwest {
     };
 }
 if_wasm! {
-    use reqwasm::http::Request;
+    use gloo_net::http::Request;
     use serde::de::DeserializeOwned;
 
     pub(crate) async fn _get<T>(url: &str) -> Result<T, FilterListError>
     where
         T: DeserializeOwned,
     {
-        let response = Request::get(url).send().await.map_err(|e| FilterListError::RequestError(e))?;
+        let response = Request::get(url).send().await?;
         let status = response.status();
-        let body = response.text().await.map_err(|e| FilterListError::RequestError(e))?;
+        let body = response.text().await?;
 
         if status == 200 {
             let data: T = serde_json::from_str(&body)?;

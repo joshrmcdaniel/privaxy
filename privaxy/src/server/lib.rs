@@ -36,7 +36,10 @@ pub mod logging;
 mod proxy;
 mod response_filter;
 pub mod statistics;
+mod tls;
 mod web_gui;
+
+pub use tls::install_tls_provider;
 
 pub const WEBAPP_FRONTEND_DIR: Dir<'_> = include_dir!("web_frontend/dist");
 
@@ -166,12 +169,7 @@ async fn handle_signals(
 }
 
 pub async fn start_privaxy() -> PrivaxyServer {
-    // rustls 0.23 no longer bakes in a crypto provider: a process-wide default
-    // must be installed before any TLS config is built (the proxy's per-host
-    // certs, the upstream HTTPS connector, the reqwest client, and the web GUI
-    // TLS listener all rely on it). We pin the `ring` provider so the tier-3
-    // MIPS/musl cross builds keep working (aws-lc-rs needs a C toolchain).
-    let _ = rustls::crypto::ring::default_provider().install_default();
+    install_tls_provider();
 
     // Install the global logger first so every subsequent record is both
     // written to stderr and made available to the `/api/logs` stream. The
@@ -524,7 +522,7 @@ fn web_tls_server_config(
 
     let certs = vec![CertificateDer::from(cert.to_der().unwrap())];
     let key = PrivateKeyDer::try_from(key.private_key_to_der().unwrap()).unwrap();
-    rustls::ServerConfig::builder()
+    tls::server_builder()
         .with_no_client_auth()
         .with_single_cert(certs, key)
         .expect("valid web GUI TLS certificate/key")

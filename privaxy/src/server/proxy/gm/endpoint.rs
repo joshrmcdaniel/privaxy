@@ -378,7 +378,7 @@ mod tests {
     }
 
     fn client() -> reqwest::Client {
-        let _ = rustls::crypto::ring::default_provider().install_default();
+        crate::install_tls_provider();
         reqwest::Client::builder().no_proxy().build().unwrap()
     }
 

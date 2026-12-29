@@ -39,7 +39,7 @@ async fn subscription_refresh_toggle_custom_filters_and_sighup() {
     fs::DirBuilder::new().mode(0o700).create(&home).unwrap();
     let mut fixture = Fixture { home, server: None };
     std::env::set_var("PRIVAXY_BASE_PATH", &fixture.home);
-    let _ = rustls::crypto::ring::default_provider().install_default();
+    privaxy::install_tls_provider();
     let mut cfg = Configuration::read_from_home().await.unwrap();
     let origin = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let url = format!("http://{}", origin.local_addr().unwrap());
