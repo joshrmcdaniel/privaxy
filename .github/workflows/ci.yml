@@ -11,6 +11,9 @@ on:
     branches:
       - main
       - develop
+  schedule:
+    # Refresh the runtime base for latest each Monday at 05:17 UTC.
+    - cron: '17 5 * * 1'
 
 concurrency:
   group: ${{ github.workflow }}-${{ github.ref }}
@@ -24,8 +27,19 @@ env:
   PACKAGING_TOOLS: cargo-deb@3.8.0,cargo-generate-rpm@0.21.0
 
 jobs:
+  cargo_audit:
+    name: Audit Rust dependencies
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v6
+      - uses: taiki-e/install-action@72c3ce8c13229c05980c8b8d810f42bc12148908 # v2.91.12
+        with:
+          tool: cargo-audit@0.23.0
+      - run: cargo audit --file Cargo.lock
+
   clippy_check:
     name: Run clippy check
+    if: github.event_name != 'schedule'
     needs: [build_frontend]
     runs-on: ubuntu-latest
     continue-on-error: true
@@ -52,7 +66,7 @@ jobs:
           path: web_frontend/dist
 
       - name: Run clippy
-        run: cargo clippy --all-targets -- -D warnings
+        run: cargo clippy --locked --all-targets -- -D warnings
         working-directory: .
 
   rustfmt:
@@ -70,18 +84,21 @@ jobs:
 
       - name: Run cargo fmt
         run: cargo fmt --all -- --check
+
   image_meta:
     name: Validate version and compute image tag
+    # A push that deletes a branch or tag must never republish it.
+    if: github.event.deleted != true
     runs-on: ubuntu-latest
     outputs:
-      image_tag: ${{ steps.vars.outputs.image_tag }}
-      image_name: ${{ steps.vars.outputs.image_name }}
+      image_tag: ${{ steps.version.outputs.image_tag }}
+      image_name: ghcr.io/joshrmcdaniel/privaxy
       package_version: ${{ steps.version.outputs.package_version }}
     steps:
       - name: Checkout
         uses: actions/checkout@v6
 
-      - name: Validate release version
+      - name: Validate release version and select the publication tag
         id: version
         run: |
           python3 - <<'PY'
@@ -90,36 +107,28 @@ jobs:
 
           with open("privaxy/Cargo.toml", "rb") as manifest:
               version = tomllib.load(manifest)["package"]["version"]
+          event = os.environ["GITHUB_EVENT_NAME"]
           ref = os.environ["GITHUB_REF"]
-          if ref.startswith("refs/tags/v"):
-              tag_version = ref.removeprefix("refs/tags/v")
-              if tag_version != version:
-                  print(f"::error::Release tag v{tag_version} does not match privaxy/Cargo.toml version {version}")
+          # An empty tag means build and scan locally without logging in to GHCR.
+          tag = ""
+          if event in ("push", "schedule") and ref == "refs/heads/main":
+              tag = "latest"
+          elif event == "push" and ref == "refs/heads/develop":
+              tag = "dev"
+          elif event == "push" and ref.startswith("refs/tags/v"):
+              tag = ref.removeprefix("refs/tags/v")
+              if tag != version:
+                  print(f"::error::Release tag v{tag} does not match privaxy/Cargo.toml version {version}")
                   raise SystemExit(1)
+          print(f"Image tag: {tag or 'scan only'}")
           with open(os.environ["GITHUB_OUTPUT"], "a") as output:
               print(f"package_version={version}", file=output)
+              print(f"image_tag={tag}", file=output)
           PY
-
-      - name: Get image tag
-        id: vars
-        run: |
-          rel="${GITHUB_REF#refs/*/}"
-          if [[ "$rel" =~ ^v?[0-9]+\.[0-9]+\.[0-9]+ ]] ; then
-            tag="${rel#v}"
-          elif [ "$rel" = "develop" ]; then
-            tag="dev"
-          elif [ "$rel" = "main" ]; then
-            tag="latest"
-          else
-            tag="$(echo "$GITHUB_SHA" | cut -c1-7)"
-          fi
-          echo "Using $tag as image tag"
-          echo "image_tag=$tag" >> "$GITHUB_OUTPUT"
-          echo "image_name=ghcr.io/joshrmcdaniel/privaxy" >> "$GITHUB_OUTPUT"
 
   image_build:
     name: Build docker image (${{ matrix.platform }})
-    needs: [image_meta, ci]
+    needs: [image_meta, cargo_audit, ci]
     runs-on: ${{ matrix.runner }}
     permissions:
       contents: read
@@ -154,8 +163,13 @@ jobs:
       - name: Set up Docker Buildx
         uses: docker/setup-buildx-action@v3
 
+      - name: Install Trivy
+        uses: taiki-e/install-action@72c3ce8c13229c05980c8b8d810f42bc12148908 # v2.91.12
+        with:
+          tool: trivy@0.77.0
+
       - name: Log in to GitHub Container Registry
-        if: github.event_name == 'push'
+        if: needs.image_meta.outputs.image_tag != ''
         uses: docker/login-action@v3
         with:
           registry: ghcr.io
@@ -174,6 +188,7 @@ jobs:
         with:
           context: .
           file: ./Dockerfile
+          pull: true
           platforms: ${{ matrix.platform }}
           build-args: |
             BUILD_MODE=prebuilt
@@ -182,18 +197,54 @@ jobs:
           annotations: ${{ steps.meta.outputs.annotations }}
           cache-from: type=gha,scope=${{ matrix.cache_scope }}
           cache-to: type=gha,mode=max,scope=${{ matrix.cache_scope }}
-          # PRs validate the image build without publishing to the registry.
-          outputs: ${{ github.event_name == 'push' && format('type=image,name={0},push-by-digest=true,name-canonical=true,push=true', needs.image_meta.outputs.image_name) || 'type=cacheonly' }}
+          # PRs scan a local archive. Publishable builds stage untagged digests
+          # so Trivy checks the exact images used for the multi-arch manifest.
+          outputs: >-
+            ${{ needs.image_meta.outputs.image_tag != ''
+              && format('type=image,name={0},push-by-digest=true,name-canonical=true,push=true', needs.image_meta.outputs.image_name)
+              || format('type=docker,dest={0}/privaxy.tar', runner.temp) }}
+
+      - name: Scan the runtime image with Trivy
+        env:
+          IMAGE_NAME: ${{ needs.image_meta.outputs.image_name }}
+          IMAGE_TAG: ${{ needs.image_meta.outputs.image_tag }}
+          DIGEST: ${{ steps.build.outputs.digest }}
+          PLATFORM: ${{ matrix.platform }}
+        run: |
+          if [[ -n "$IMAGE_TAG" ]]; then
+            if [[ ! "$DIGEST" =~ ^sha256:[0-9a-f]{64}$ ]]; then
+              echo "::error::Buildx did not return a valid image digest."
+              exit 1
+            fi
+            image_args=(--image-src remote --platform "$PLATFORM" "$IMAGE_NAME@$DIGEST")
+          else
+            image_args=(--input "$RUNNER_TEMP/privaxy.tar")
+          fi
+          report="$RUNNER_TEMP/trivy.json"
+          trivy image --scanners vuln --severity HIGH,CRITICAL --no-progress \
+            --format json --output "$report" "${image_args[@]}"
+          trivy convert --format table "$report"
+          # Show unfixed findings too, but only block on actionable updates.
+          unfixed=$(jq '[.Results[].Vulnerabilities[]? | select(.FixedVersion | length == 0)] | length' "$report")
+          if (( unfixed > 0 )); then
+            echo "::warning::Trivy found $unfixed high or critical vulnerabilities with no available fix."
+          fi
+          fixed=$(jq '[.Results[].Vulnerabilities[]? | select(.FixedVersion | length > 0)] | length' "$report")
+          if (( fixed > 0 )); then
+            echo "::error::Trivy found $fixed high or critical vulnerabilities with fixes available."
+            exit 1
+          fi
 
       - name: Export digest
-        if: github.event_name == 'push'
+        if: needs.image_meta.outputs.image_tag != ''
+        env:
+          DIGEST: ${{ steps.build.outputs.digest }}
         run: |
           mkdir -p /tmp/digests
-          digest="${{ steps.build.outputs.digest }}"
-          touch "/tmp/digests/${digest#sha256:}"
+          touch "/tmp/digests/${DIGEST#sha256:}"
 
       - name: Upload digest
-        if: github.event_name == 'push'
+        if: needs.image_meta.outputs.image_tag != ''
         uses: actions/upload-artifact@v4
         with:
           name: image-digest-${{ matrix.cache_scope }}
@@ -204,7 +255,7 @@ jobs:
   image_merge:
     name: Merge multi-arch manifest
     needs: [image_meta, image_build]
-    if: github.event_name == 'push'
+    if: needs.image_meta.outputs.image_tag != ''
     runs-on: ubuntu-latest
     permissions:
       contents: read
@@ -233,15 +284,22 @@ jobs:
           IMAGE_NAME: ${{ needs.image_meta.outputs.image_name }}
           IMAGE_TAG: ${{ needs.image_meta.outputs.image_tag }}
         run: |
-          docker buildx imagetools create \
-            -t "${IMAGE_NAME}:${IMAGE_TAG}" \
-            $(printf "${IMAGE_NAME}@sha256:%s " *)
+          images=()
+          for digest in *; do
+            images+=("${IMAGE_NAME}@sha256:${digest}")
+          done
+          if (( ${#images[@]} != 2 )); then
+            echo "::error::Expected scanned image digests for both AMD64 and ARM64."
+            exit 1
+          fi
+          docker buildx imagetools create -t "${IMAGE_NAME}:${IMAGE_TAG}" "${images[@]}"
 
       - name: Inspect image
         env:
           IMAGE_NAME: ${{ needs.image_meta.outputs.image_name }}
           IMAGE_TAG: ${{ needs.image_meta.outputs.image_tag }}
         run: docker buildx imagetools inspect "${IMAGE_NAME}:${IMAGE_TAG}"
+
   # Builds the Yew/WASM frontend once and uploads `web_frontend/dist/` as an
   # artifact. Every downstream Rust build job downloads it and places it back
   # at `web_frontend/dist/` so the server's `include_dir!` can pick it up.
@@ -281,7 +339,7 @@ jobs:
           tool: trunk
 
       - name: Build web frontend
-        run: trunk build --release
+        run: trunk build --release --locked
         working-directory: ./web_frontend
 
       # Preprocess uBlock scriptlets into the JSON form expected by adblock-rust.
@@ -316,26 +374,15 @@ jobs:
   ci:
     name: Build
     needs: [rustfmt, build_frontend]
-    runs-on: ${{ matrix.os }}
+    runs-on: ${{ matrix.arch == 'aarch64' && 'ubuntu-22.04-arm' || 'ubuntu-22.04' }}
     strategy:
       matrix:
-        include:
-          - build: linux
-            os: ubuntu-22.04
-            rust: stable
-            target: x86_64-unknown-linux-gnu
-          - build: linux
-            os: ubuntu-22.04-arm
-            rust: stable
-            target: aarch64-unknown-linux-gnu
-          - build: linux
-            os: ubuntu-22.04
-            rust: stable
-            target: x86_64-unknown-linux-musl
-          - build: linux
-            os: ubuntu-22.04-arm
-            rust: stable
-            target: aarch64-unknown-linux-musl
+        arch: [x86_64, aarch64]
+        # Only the GNU binaries are used by the scheduled Docker rebuild.
+        libc: ${{ fromJSON(github.event_name == 'schedule' && '["gnu"]' || '["gnu", "musl"]') }}
+    env:
+      RUST_TARGET: ${{ matrix.arch }}-unknown-linux-${{ matrix.libc }}
+      BUILD_PACKAGES: ${{ github.event_name != 'schedule' && matrix.libc == 'gnu' }}
     steps:
       - name: Checkout
         uses: actions/checkout@v6
@@ -343,19 +390,19 @@ jobs:
       - name: Install rust
         uses: dtolnay/rust-toolchain@stable
         with:
-          targets: ${{ matrix.target }}
+          targets: ${{ env.RUST_TARGET }}
 
       - name: Cache build artifacts
         uses: Swatinem/rust-cache@v2
         with:
           workspaces: . -> target
-          key: native-${{ matrix.target }}
+          key: native-${{ env.RUST_TARGET }}
 
       - name: Install cross build dependencies
-        if: matrix.target == 'aarch64-unknown-linux-gnu'
+        if: env.RUST_TARGET == 'aarch64-unknown-linux-gnu'
         run: sudo apt-get update && sudo apt-get install -y gcc-aarch64-linux-gnu libc6-dev-arm64-cross
       - name: Install musl build dependencies
-        if: endsWith(matrix.target, '-musl')
+        if: matrix.libc == 'musl'
         run: sudo apt-get update && sudo apt-get install -y musl-tools musl-dev
 
       - name: Download prebuilt web frontend
@@ -374,41 +421,42 @@ jobs:
         env:
           CC_x86_64_unknown_linux_musl: musl-gcc
           CC_aarch64_unknown_linux_musl: musl-gcc
-        run: cargo build --release --target ${{ matrix.target }} --bin privaxy --target-dir target
+        run: cargo build --locked --release --target "$RUST_TARGET" --bin privaxy --target-dir target
 
       - name: Install packaging tools
-        if: ${{ !endsWith(matrix.target, '-musl') }}
+        if: env.BUILD_PACKAGES == 'true'
         uses: taiki-e/install-action@v2
         with:
           tool: ${{ env.PACKAGING_TOOLS }}
 
       - name: Build packages
-        if: ${{ !endsWith(matrix.target, '-musl') }}
+        if: env.BUILD_PACKAGES == 'true'
         run: |
           # target/ is cached; discard packages from previous versions.
-          rm -f target/${{ matrix.target }}/release/privaxy_*.deb \
-                target/${{ matrix.target }}/release/privaxy-*.rpm
-          cargo deb --no-build -p privaxy --target ${{ matrix.target }} -o target/${{ matrix.target }}/release
-          cargo generate-rpm -p privaxy --target ${{ matrix.target }} -o target/${{ matrix.target }}/release
+          rm -f "target/$RUST_TARGET/release/"privaxy_*.deb \
+                "target/$RUST_TARGET/release/"privaxy-*.rpm
+          cargo deb --no-build -p privaxy --target "$RUST_TARGET" -o "target/$RUST_TARGET/release"
+          cargo generate-rpm -p privaxy --target "$RUST_TARGET" -o "target/$RUST_TARGET/release"
       - uses: actions/upload-artifact@v4
-        if: ${{ !endsWith(matrix.target, '-musl') }}
+        if: env.BUILD_PACKAGES == 'true'
         with:
-          name: privaxy-deb-${{ matrix.target }}
-          path: target/${{ matrix.target }}/release/privaxy_*.deb
+          name: privaxy-deb-${{ env.RUST_TARGET }}
+          path: target/${{ env.RUST_TARGET }}/release/privaxy_*.deb
       - uses: actions/upload-artifact@v4
-        if: ${{ !endsWith(matrix.target, '-musl') }}
+        if: env.BUILD_PACKAGES == 'true'
         with:
-          name: privaxy-rpm-${{ matrix.target }}
-          path: target/${{ matrix.target }}/release/privaxy-*.rpm
+          name: privaxy-rpm-${{ env.RUST_TARGET }}
+          path: target/${{ env.RUST_TARGET }}/release/privaxy-*.rpm
       - uses: actions/upload-artifact@v4
         with:
-          name: privaxy-${{ matrix.target }}
+          name: privaxy-${{ env.RUST_TARGET }}
           path: |
-            target/${{ matrix.target }}/release/privaxy
+            target/${{ env.RUST_TARGET }}/release/privaxy
 
   # MIPS targets are tier-3 in rustc as of 1.72
   ci_mips:
     name: Build (MIPS)
+    if: github.event_name != 'schedule'
     needs: [rustfmt, build_frontend]
     runs-on: ${{ matrix.os }}
     strategy:
@@ -458,7 +506,7 @@ jobs:
           path: privaxy/prebuilt
 
       - name: Build server
-        run: cross build --release --target ${{ matrix.target }} --bin privaxy --target-dir target
+        run: cross build --locked --release --target ${{ matrix.target }} --bin privaxy --target-dir target
 
       - name: Install packaging tools
         if: ${{ endsWith(matrix.target, '-linux-gnu') }}
@@ -498,7 +546,7 @@ jobs:
     name: Create GitHub Release
     needs: [image_meta, ci, ci_mips, image_merge]
     runs-on: ubuntu-latest
-    if: startsWith(github.ref, 'refs/tags/v')
+    if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
     permissions:
       contents: write
     steps:

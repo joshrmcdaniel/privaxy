@@ -297,6 +297,8 @@ docker run -d --name privaxy --restart unless-stopped \
 - `<version>` maps to official releases
 - `<sha>` maps to a specific commit
 
+> `latest` and `dev` are rebuilt weekly
+
 ### From source
 
 ```sh
@@ -341,12 +343,13 @@ services:
         max-file: "3"
 ```
 
-Tags:
+This example uses [`latest`](#docker). To pick up a rebuilt image, pull it and
+recreate the service.
 
-- `dev` is mapped to the develop branch
-- `latest` is mapped to the main branch
-- `<version>` maps to official releases
-- `<sha>` maps to a specific commit
+```sh
+docker compose pull privaxy
+docker compose up -d privaxy
+```
 
 ## Setup
 
