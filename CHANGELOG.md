@@ -1,5 +1,54 @@
 # Changelog
 
+## v0.8.2
+
+See the [release notes](RELEASE.md) for highlights and upgrade instructions.
+
+- Add [response body filters](README.md#response-body-filters). Custom filters
+  and trusted uBlock Origin lists can use `$replace` to substitute text. Any
+  list can use `$jsonprune` to remove JSON properties or array elements and
+  can add exceptions for either modifier. Substitutions run before JSON
+  pruning, followed by HTML script and style injection.
+- Support gzip, Brotli, and deflate for response filters. Limit input to
+  1 MiB both before and after decoding. If an edit fails or exceeds a size
+  or time limit, discard all edits and continue with the original body.
+  Count a response only once when both filtering and HTML injection modify it.
+- Limit each response modifier to 256 distinct rules, including exceptions,
+  across enabled lists and Custom filters. Exceeding the limit disables that
+  modifier on all sites until a reload brings it back within the limit.
+  The web UI and authenticated `GET /api/filters/status` endpoint report
+  which modifiers are disabled.
+- Fix [`$removeparam` forwarding](README.md#removing-query-parameters) for HTTP,
+  HTTPS, and protocol upgrades. Match rules against the original URL and
+  remove matching query parameters once before forwarding. Preserve the
+  request method, body, path, and CONNECT destination. Blocks, local resource
+  redirects, and configured DNS-over-HTTPS redirects take precedence.
+- Keep filtering active when the `Referer` header is malformed by falling back
+  to the destination URL. Rebuild filters in the background after list
+  refreshes, custom edits, and SIGHUP so each request uses one consistent
+  set of rules.
+- Add persistent log exclusions under Settings → Debug. Hostname patterns
+  and literal message text match case-insensitively. Saving immediately
+  removes matching entries from recent logs and suppresses them in server
+  output and Live logs, including dependency logs. Existing log files,
+  proxy filtering, and statistics are unchanged.
+- Update Rust and frontend dependencies, including the patched adblock 0.14.0,
+  lol_html 3.0.3, Argon2 0.6, Tera 2.4, and Tailwind CSS 4.3.5.
+  Adapt the filtering, HTML rewriting, password hashing, PAC templates, and CSS
+  build APIs. Pass the actual HTTP method to method-scoped blocking and exception rules.
+- Update bundled OpenSSL to 4.1.0 and configure rustls 0.23.49 explicitly to
+  keep the ring provider and existing TLS protocol defaults.
+- Restore the optional `filterlists-api` WASM client by switching its
+  `reqwasm` feature to gloo-net 0.8, the same version used by the web UI.
+- Keep saved password hashes compatible and retain per-list rule diagnostics.
+  Keep redb pinned to 4.2.0 because newer releases still fail GNU MIPS builds.
+  Increase the compiler recursion limit for Warp routes on current nightly.
+- Replace the obsolete npm tool dependencies with the Tailwind CLI and forms
+  plugin, remove unused Rust dependencies and the obsolete nested Cargo lockfile,
+  and refresh the workspace and npm lockfiles. Build with current stable Rust
+  (nightly for MIPS), Node.js 20+, and `npm ci`. The web UI now requires
+  Safari 16.4+, Chrome 111+, or Firefox 128+.
+
 ## v0.8.1
 
 - Use the combined uBlock Origin CDN lists for Ads, Badware risks, Privacy, Quick

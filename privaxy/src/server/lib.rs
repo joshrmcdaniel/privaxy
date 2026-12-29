@@ -1,3 +1,6 @@
+// Warp's composed routes need additional trait-solving depth on current nightly.
+#![recursion_limit = "256"]
+
 use crate::blocker::AdblockRequester;
 use crate::configuration::{FilterFailureStore, NetworkConfig};
 use crate::proxy::exclusions::LocalExclusionStore;
@@ -31,15 +34,19 @@ pub mod configuration;
 mod filter_list;
 pub mod logging;
 mod proxy;
+mod response_filter;
 pub mod statistics;
+mod tls;
 mod web_gui;
+
+pub use tls::install_tls_provider;
 
 pub const WEBAPP_FRONTEND_DIR: Dir<'_> = include_dir!("web_frontend/dist");
 
 /// Custom `getrandom` backend for the `mips{,el}-unknown-linux-gnu` cross
 /// targets.
 ///
-/// getrandom 0.3's default Linux backend for these targets calls the libc
+/// getrandom 0.3/0.4's default Linux backend for these targets calls the libc
 /// `getrandom()` wrapper, which the cross-toolchain's pre-2.25 glibc does not
 /// export — so the binary fails to link (`undefined reference to getrandom`).
 /// We point getrandom at its `custom` backend for these triples (see
@@ -103,7 +110,11 @@ pub(crate) fn parse_ip_address(ip_str: &str) -> IpAddr {
     IpAddr::from_str(ip_str).unwrap()
 }
 
-async fn handle_signals(statistics: statistics::Statistics) -> (Arc<Notify>, Arc<Notify>) {
+async fn handle_signals(
+    statistics: statistics::Statistics,
+    updater: tokio::sync::mpsc::Sender<configuration::Configuration>,
+    save_lock: Arc<tokio::sync::Mutex<()>>,
+) -> (Arc<Notify>, Arc<Notify>) {
     let notify_shutdown = Arc::new(Notify::new());
     let notify_reload = Arc::new(Notify::new());
     let notify_shutdown_clone = notify_shutdown.clone();
@@ -122,6 +133,21 @@ async fn handle_signals(statistics: statistics::Statistics) -> (Arc<Notify>, Arc
                 _ = hup_signal.recv() => {
                     log::info!("Received SIGHUP signal, restarting child processes...");
                     notify_reload_clone.notify_waiters();
+                    // UI saves already enqueue filters. File edits need the same
+                    // path, without holding up either listener for a rebuild.
+                    let updater = updater.clone();
+                    let save_lock = save_lock.clone();
+                    tokio::spawn(async move {
+                        let _guard = save_lock.lock().await;
+                        match configuration::Configuration::read_from_home().await {
+                            Ok(config) => {
+                                if updater.send(config).await.is_err() {
+                                    log::error!("Filter updater unavailable on SIGHUP");
+                                }
+                            }
+                            Err(error) => log::error!("Keeping previous filters on SIGHUP: {error}"),
+                        }
+                    });
                 }
                 _ = async { tokio::select! { _ = term_signal.recv() => {}, _ = int_signal.recv() => {} } } => {
                     log::info!("Shutting down; flushing persistent statistics...");
@@ -143,20 +169,14 @@ async fn handle_signals(statistics: statistics::Statistics) -> (Arc<Notify>, Arc
 }
 
 pub async fn start_privaxy() -> PrivaxyServer {
-    // rustls 0.23 no longer bakes in a crypto provider: a process-wide default
-    // must be installed before any TLS config is built (the proxy's per-host
-    // certs, the upstream HTTPS connector, the reqwest client, and the web GUI
-    // TLS listener all rely on it). We pin the `ring` provider so the tier-3
-    // MIPS/musl cross builds keep working (aws-lc-rs needs a C toolchain).
-    let _ = rustls::crypto::ring::default_provider().install_default();
+    install_tls_provider();
 
     // Install the global logger first so every subsequent record is both
     // written to stderr and made available to the `/api/logs` stream. The
     // configured level is applied once the configuration is read below.
     let log_handle = logging::init(logging::LogLevel::default().to_level_filter());
 
-    // We use reqwest instead of hyper's client to perform most of the proxying as it's more convenient
-    // to handle compression as well as offers a more convenient interface.
+    // Shared auto-decoding client for subscriptions and other internal requests.
     let client = http_client_builder().build().unwrap();
 
     let configuration = match configuration::Configuration::read_from_home().await {
@@ -170,9 +190,11 @@ pub async fn start_privaxy() -> PrivaxyServer {
         }
     };
 
-    // Apply the persisted application log level now that configuration is
-    // available; the web UI can change it on the fly afterwards.
-    log_handle.set_level(configuration.debug.log_level.to_level_filter());
+    // Apply persisted logging preferences before starting any workers.
+    if let Err(error) = log_handle.configure(&configuration.debug) {
+        eprintln!("Unable to apply debug settings: {error}");
+        std::process::exit(1);
+    }
 
     let local_exclusion_store = LocalExclusionStore::from_configuration(&configuration);
     let local_exclusion_store_clone = local_exclusion_store.clone();
@@ -249,9 +271,14 @@ pub async fn start_privaxy() -> PrivaxyServer {
 
     let configuration_save_lock = Arc::new(tokio::sync::Mutex::new(()));
 
-    let (_notify_shutdown, notify_reload) = handle_signals(statistics.clone()).await;
+    let (_notify_shutdown, notify_reload) = handle_signals(
+        statistics.clone(),
+        configuration_updater_tx.clone(),
+        configuration_save_lock.clone(),
+    )
+    .await;
 
-    let block_disable_ref = blocking_disabled_store.clone();
+    let frontend_blocker = blocker_requester.clone();
     let local_exclusion_store_ref = local_exclusion_store.clone();
     let tls_failure_store_ref = tls_failure_store.clone();
     let filter_failure_store_ref = filter_failure_store.clone();
@@ -279,7 +306,7 @@ pub async fn start_privaxy() -> PrivaxyServer {
                 gm_storage_ref.clone(),
                 private_network_access_ref.clone(),
                 stats_clone.clone(),
-                block_disable_ref.clone(),
+                frontend_blocker.clone(),
                 configuration_updater_tx_ref.clone(),
                 cfg_lock_frontend.clone(),
                 notify_reload_frontend.clone(),
@@ -340,10 +367,14 @@ pub async fn start_privaxy() -> PrivaxyServer {
             local_exclusion_store.replace_configuration(&cfg);
             {
                 // Serialize this re-read/apply with the settings API. A reload
-                // must not restore a stale privacy policy over a concurrent save.
+                // must not restore stale statistics or logging preferences
+                // over a concurrent save.
                 let _guard = cfg_lock_backend.lock().await;
                 match configuration::Configuration::read_from_home().await {
                     Ok(current) => {
+                        if let Err(error) = log_handle.configure(&current.debug) {
+                            log::error!("Could not apply debug settings: {error}");
+                        }
                         if let Err(error) = statistics.configure_history(current.statistics).await {
                             log::error!("Could not apply statistics settings: {error}");
                         }
@@ -403,7 +434,7 @@ async fn privaxy_frontend(
     gm_storage: GmStorageStore,
     private_network_access: PrivateNetworkAccess,
     statistics: statistics::Statistics,
-    block_disable_ref: blocker::BlockingDisabledStore,
+    frontend_blocker: AdblockRequester,
     configuration_updater_tx: tokio::sync::mpsc::Sender<configuration::Configuration>,
     configuration_save_lock: Arc<tokio::sync::Mutex<()>>,
     notify_reload: Arc<tokio::sync::Notify>,
@@ -412,7 +443,7 @@ async fn privaxy_frontend(
     let frontend = web_gui::get_frontend(
         broadcast_tx.clone(),
         statistics.clone(),
-        &block_disable_ref,
+        &frontend_blocker,
         &configuration_updater_tx,
         &configuration_save_lock,
         &local_exclusion_store,
@@ -491,7 +522,7 @@ fn web_tls_server_config(
 
     let certs = vec![CertificateDer::from(cert.to_der().unwrap())];
     let key = PrivateKeyDer::try_from(key.private_key_to_der().unwrap()).unwrap();
-    rustls::ServerConfig::builder()
+    tls::server_builder()
         .with_no_client_auth()
         .with_single_cert(certs, key)
         .expect("valid web GUI TLS certificate/key")

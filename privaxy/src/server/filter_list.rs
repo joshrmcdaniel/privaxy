@@ -1,9 +1,26 @@
 //! uBO conditional directives and source permissions, before adblock-rust parsing.
-use adblock::resources::PermissionMask;
+use adblock::{lists::ParseOptions, resources::PermissionMask, ResponsePermissions};
 use url::Url;
 
 /// Also used by build-scriptlets.mjs for upstream `requiresTrust` resources.
-pub(crate) const TRUSTED_SCRIPTLETS: PermissionMask = PermissionMask::from_bits(1);
+const TRUSTED_SCRIPTLETS: PermissionMask = PermissionMask::from_bits(1);
+pub(crate) const RESPONSE_PERMISSIONS: ResponsePermissions = ResponsePermissions {
+    replace: PermissionMask::from_bits(2),
+    jsonprune: PermissionMask::from_bits(0),
+};
+
+/// Use the same source permissions for subscription validation and engine builds.
+pub(crate) fn parse_options(trusted: bool) -> ParseOptions {
+    ParseOptions {
+        permissions: if trusted {
+            TRUSTED_SCRIPTLETS | RESPONSE_PERMISSIONS.replace
+        } else {
+            PermissionMask::default()
+        },
+        response_permissions: RESPONSE_PERMISSIONS,
+        ..Default::default()
+    }
+}
 
 pub(crate) struct FilterList {
     pub name: String,
@@ -11,7 +28,7 @@ pub(crate) struct FilterList {
     pub trusted: bool,
 }
 
-/// Only the official uBO filter repositories have automatic scriptlet trust.
+/// Only the official uBO filter repositories have automatic scriptlet and substitution trust.
 /// In particular, neither a lookalike host nor arbitrary GitHub lists qualify.
 pub(crate) fn is_trusted_source(url: &Url) -> bool {
     url.scheme() == "https"
@@ -36,8 +53,8 @@ pub(crate) fn is_trusted_source(url: &Url) -> bool {
 }
 
 /// A portable uBO syntax profile. A shared proxy cannot assume its clients use
-/// Firefox, Chromium, or a mobile browser. HTML rewriting for injection does not
-/// implement uBO HTML filtering/$replace or $ipaddress, so those capabilities
+/// Firefox, Chromium, or a mobile browser. Injection and individual response
+/// modifiers do not implement general uBO HTML filtering or $ipaddress. These
 /// must remain false and lists can select their scriptlet fallbacks instead.
 fn token_value(token: &str) -> Option<bool> {
     let (negated, token) = match token.strip_prefix('!') {

@@ -100,8 +100,9 @@ although their rules are also included in the combined Ads and Privacy lists.
 
 Filter-list `!#if`, `!#else`, and `!#endif` directives use a portable uBO syntax
 profile (`ext_ublock` enabled, browser-specific flags and unsupported capabilities
-disabled). This selects scriptlet fallbacks for `!cap_html_filtering`; proxy HTML
-injection does not implement uBO's HTML-filtering or `$replace` syntax. Unknown
+disabled). Privaxy keeps `cap_html_filtering` false so lists can select their
+scriptlet fallbacks. The response modifiers below cover only a subset of
+filter syntax. General uBO HTML filtering remains unsupported. Unknown
 conditions retain both branches, matching uBO, and are reported in the logs.
 Active `!#include` directives load relative sub-lists from the same directory or
 its descendants, following uBO's subscription format. Includes are expanded
@@ -119,9 +120,156 @@ warnings do not mean the whole list failed to load. Filter syntax and browser
 integration still differ from the uBO extension, so list compatibility does not
 guarantee identical results on every video site.
 
+### Removing query parameters
+
+`||example.test/api?$removeparam=track,xhr` removes every nonempty
+`track=value` pair from matching XHR requests. Keys are case sensitive and
+may contain ASCII letters, digits, underscores and hyphens. Bare keys and
+empty values stay in place. Without an explicit request type, the engine
+applies `$removeparam` to documents, subdocuments and XHR.
+
+Privaxy matches rules and records requests using the original URL. Blocks
+and local resource redirects take priority. For a forwarded request, Privaxy
+applies the engine's query change once, keeping the method, body, path and
+destination, including any CONNECT pin. A configured DNS-over-HTTPS redirect
+takes precedence and uses the original DNS request.
+
+### Response body filters
+
+Privaxy can change an upstream response before it reaches the browser.
+The [vendored adblock 0.14.0 patch](vendor/adblock/PRIVAXY.md) parses the
+rules, compiles the expressions during list loading and selects the permitted
+actions for each request. Privaxy applies them to eligible HTTP bodies.
+Body filters leave the request URL alone. The literal `$rewrite` option remains an
+alias for `$redirect` and serves a local resource.
+
+The syntax is a subset of
+[AdGuard's response modifiers](https://adguard.com/kb/general/ad-filtering/create-own-filters/#replace-modifier)
+and follows [uBO's trust requirement for substitution](https://github.com/gorhill/uBlock/wiki/Static-filter-syntax#replace).
+Only **Custom filters** and the official uBO sources trusted for scriptlets
+receive the additional permission to run `$replace`. Any list may use
+[`$jsonprune`](https://adguard.com/kb/general/ad-filtering/create-own-filters/#jsonprune-modifier)
+or suppress either modifier with an exception.
+
+The first example replaces the first quoted `"adSlots"` string. The second
+removes every property with that key.
+
+```text
+||example.test/api?$replace=/"adSlots"/"no_ads"/
+||example.test/api?$jsonprune=$..[adSlots]
+||example.test/feed$xhr,method=POST,replace=/item-(\d+)/entry-\$1/g,domain=reader.test
+||example.test/feed$jsonprune=$.items[0]
+@@||example.test/feed/preview$replace
+```
+
+**Substitution.** `$replace=/pattern/replacement/flags` uses the
+[Rust regex syntax](https://docs.rs/regex/latest/regex/#syntax). The first
+match is replaced by default. Use `g` for all non-overlapping matches, `i` for
+case-insensitive matching, `m` for line anchors and `s` for dot matching
+newlines. Repeated or other suffix flags, empty patterns, lookaround and
+pattern backreferences are rejected. An empty replacement deletes the match.
+The `$replace=json:` and `$replace=jsonl:` dialects are unsupported.
+
+- In either slash-delimited field, `\/` means slash, `\,` means comma and
+  `\$` passes a dollar sign to the regex or substitution parser. Raw commas
+  and dollar signs are also accepted inside the fields. Escape every embedded
+  slash, including in closing HTML tags. Use `\x24` to match a literal dollar.
+- In the replacement, `$&` or `$0` copies the match, `$1` through `$99` copy
+  numbered captures and `$$` inserts a dollar. A nonparticipating group yields
+  an empty string. An undefined group or named substitution rejects the rule.
+  Use `\\`, `\n`, `\r` and `\t` for backslash, newline, carriage return and tab.
+
+**JSON deletion.** Start with `$` or `\$`. Use `$..name` or `$..[name]` to
+remove every property with that exact, case-sensitive key, including inside
+arrays. Alternatively, chain up to 32 direct steps (`.name`, `[name]` or
+`[0]`). A name matches `[A-Za-z_][A-Za-z0-9_]*`. A nonnegative decimal index
+without leading zeros selects one array element. Deletion closes the gap
+and keeps the order of the remaining elements. Missing paths and type
+mismatches leave the input alone. Root deletion, quoted names, wildcards,
+slices, unions, predicates and more steps after recursive descent are rejected.
+Pruning may compact whitespace. For example, `$..[adSlots]` changes
+`{"adSlots":[1],"data":{"adSlots":[2],"keep":true}}` to `{"data":{"keep":true}}`.
+
+**Matching and precedence**
+
+- Use ordinary adblock URL patterns (`||`, `|`, `^` and `*`), with one response
+  modifier. Full URL regexes are unsupported. Additional options may appear
+  before or after the modifier. Use `domain=site.test|~sub.site.test`
+  (alias `from=`) for ASCII source domains, `first-party`/`1p` or
+  `third-party`/`3p` (optionally negated), and `method=GET|POST` for a list
+  of GET, POST or HEAD methods. An absent or malformed Referer defaults to
+  the destination URL for both blocking and response matching.
+- With no type restriction, documents are included. Supported types are
+  `document`/`doc`, `subdocument`/`frame`, `script`, `stylesheet`/`css`,
+  `xmlhttprequest`/`xhr` and `other`. Use either positive types or negated
+  types (`~script` etc.). Negating `document` is unsupported. Type comes from
+  `Sec-Fetch-Dest` with an `Accept` fallback. Other combinations, including
+  `important`, `badfilter`, `redirect` and `removeparam` on the same rule,
+  are rejected. Logs group rejection reasons by list, including unsupported
+  paths, invalid regexes and missing permissions.
+- Exclusions and disabled filtering bypass response rules. Existing network
+  blocks and local resource redirects take priority. Ordinary network
+  exceptions affect blocking only. Use `@@pattern$replace` or
+  `@@pattern$jsonprune` to disable that modifier, or specify its exact value
+  to exempt only that value. There is no inherited page-wide exception.
+- Substitutions run first, then JSON deletions, **before** HTML script and
+  style injection. Within each modifier, identical raw values run once even
+  if several URL patterns match. Values run in lexicographic order, each
+  on the previous result. A request uses one engine snapshot across all these
+  steps. List refreshes, custom edits and SIGHUP rebuild it in the background.
+
+**Response policy and limits**
+
+Only complete, nonempty 2xx responses with UTF-8 bytes, no NUL and either
+no HTTP charset or `charset=utf-8` are eligible. Substitution accepts
+`text/plain`, `text/html`, `text/css`, and `javascript`, `ecmascript`, `xml`
+or `json` under `text/` or `application/`, plus `application/*+json`.
+Pruning accepts only those JSON types. JSON input and each substitution
+result must be valid JSON. Supported encodings are identity, gzip, Brotli
+(`br`) and zlib-wrapped deflate, one at a time.
+
+HEAD, 204/205/304, range requests, 206 or `Content-Range`, attachments,
+event streams, other media types, unknown or stacked encodings and
+`Cache-Control: no-transform` bypass transformation. Client conditionals
+are forwarded. Changed responses and HTML sent through injection get
+`Cache-Control: no-store` and lose upstream length, encoding, validators,
+digest and range metadata. The proxy preserves the status and unrelated
+headers. Unchanged non-HTML responses retain their original encoded bytes.
+
+Privaxy buffers only eligible candidates, up to **1 MiB each on the wire
+and decoded**, with a **2 MiB** limit per intermediate and final result.
+Four responses can buffer or run at once. The buffering deadline is two
+seconds and the proxy waits up to one second for processing. A worker that
+outlives that wait retains its slot until it exits. Each response allows 16
+operations, 4,096 substitutions, 64 JSON traversal levels and 64 MiB of
+cumulative searches and JSON scans, counting the remaining input per regex
+search. Rules are limited to 4,096 bytes. Regex patterns allow 1,024 bytes,
+64 nesting levels and a 128 KiB compilation size limit.
+
+**Each modifier has a global limit of 256 distinct rules.** This includes
+exceptions across enabled lists and Custom filters. The same rule with
+different permissions counts separately. Exceeding the limit disables that
+modifier on all sites for the active snapshot, since dropping an exception
+could allow unwanted changes. The signed-in web UI checks every 15 seconds
+and displays the affected modifiers until a reload brings them within the
+limit. The authenticated `GET /api/filters/status` endpoint reports
+`response_rule_limit` and `disabled_response_modifiers`.
+
+On overload, a limit, malformed data or a failed edit, Privaxy discards all
+edits. It replays any buffered prefix before streaming the rest. Eligible HTML
+still goes through the independent streaming injection pipeline. Upstream
+read failures during buffering return 502. After streaming starts, read or
+decoder failures abort the stream.
+
+Run `cargo test -p privaxy` for the loopback proxy tests. On Unix this also
+starts the binary with a temporary `PRIVAXY_BASE_PATH` and tests API updates,
+limit warnings and SIGHUP. The [patch notes](vendor/adblock/PRIVAXY.md)
+describe how to run the separate engine tests.
+
 ## Installation
 
-You can either utilize the docker image, binary, or the deb avaiable in releases.
+Install Privaxy using Docker or download a binary, Debian package, or RPM
+from [GitHub Releases](https://github.com/joshrmcdaniel/privaxy/releases).
 
 ### Debian/Ubuntu
 
@@ -150,12 +298,14 @@ docker run -d --name privaxy --restart unless-stopped \
 - `<version>` maps to official releases
 - `<sha>` maps to a specific commit
 
+> `latest` and `dev` are rebuilt weekly
+
 ### From source
 
 ```sh
 # 1. Frontend 
 cd web_frontend
-npm i
+npm ci
 trunk build --release
 
 # 2. Backend
@@ -167,9 +317,12 @@ cargo build --release
 
 Build requirements:
 
-- Rust 1.87+
-- Node.js
-- Trunk
+- Current stable Rust (the MIPS cross-builds require nightly)
+- Node.js 20+ (CI uses Node.js 24)
+- The Rust/WASM [Trunk](https://trunkrs.dev/) tool, installed with Cargo or cargo-binstall
+
+The web interface uses Tailwind CSS 4 and requires Safari 16.4+, Chrome 111+,
+or Firefox 128+. This requirement applies to the web UI, not proxied clients.
 
 ### Docker Compose
 
@@ -191,12 +344,13 @@ services:
         max-file: "3"
 ```
 
-Tags:
+This example uses [`latest`](#docker). To pick up a rebuilt image, pull it and
+recreate the service.
 
-- `dev` is mapped to the develop branch
-- `latest` is mapped to the main branch
-- `<version>` maps to official releases
-- `<sha>` maps to a specific commit
+```sh
+docker compose pull privaxy
+docker compose up -d privaxy
+```
 
 ## Setup
 

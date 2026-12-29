@@ -1,6 +1,7 @@
 mod client_hello;
 pub(crate) mod doh;
 pub(crate) mod mitm;
+mod response;
 pub(crate) mod serve;
 pub(crate) use mitm::serve_mitm_session;
 pub(crate) mod exclusions;

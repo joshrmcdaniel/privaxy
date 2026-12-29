@@ -8,18 +8,17 @@ name = "filterlists_api"
 path = "src/lib.rs"
 
 [dependencies]
-readonly = "0.2.12"
-serde = { version = "1.0.203", features = ["derive"] }
-serde_json = "1.0.117"
-reqwest = { version = "0.13", default-features = false, features = [
+readonly = "0.2.14"
+serde = { version = "1.0.230", features = ["derive"] }
+serde_json = "1.0.157"
+reqwest = { version = "0.13.5", default-features = false, features = [
     "json",
     "rustls-no-provider",
 ], optional = true }
-reqwasm = { version = "0.5.0", optional = true }
-async-trait = "0.1.80"
-thiserror = "2"
+gloo-net = { version = "0.8.0", default-features = false, features = ["http"], optional = true }
+thiserror = "2.0.27"
 
 [features]
 default = []
 reqwest = ["dep:reqwest"]
-reqwasm = ["dep:reqwasm"]
+reqwasm = ["dep:gloo-net"]

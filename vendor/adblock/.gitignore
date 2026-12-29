@@ -1,0 +1,3 @@
+# Standalone crate tests use their own lockfile and build directory.
+/Cargo.lock
+/target/

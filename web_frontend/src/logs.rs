@@ -169,9 +169,9 @@ impl Component for LogStream {
                     }
                 </legend>
                 <p class="text-gray-400 text-sm mt-1 mb-3">
-                    { "Streams the server's log output (controlled by " }
+                    { "Streams server logs using the saved log level and exclusions above. Dependency verbosity is controlled by " }
                     <span class="font-mono bg-gray-100 px-1">{ "RUST_LOG" }</span>
-                    { "). Filtering and pausing are local to this view and don't affect what the server records." }
+                    { ". The minimum level, Pause, and Clear controls below affect only this view." }
                 </p>
 
                 if !self.connected {

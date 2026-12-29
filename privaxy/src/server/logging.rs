@@ -13,15 +13,19 @@
 //! via the Debug settings — no restart or `RUST_LOG` change required. Records
 //! from dependencies keep their `RUST_LOG`-derived filtering so the stream
 //! isn't drowned in third-party noise.
+//! Persistent domain and message exclusions apply to both sources, before
+//! writing to stderr, retaining history, or broadcasting a record.
 
+use crate::configuration::DebugConfig;
 use std::collections::VecDeque;
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, RwLock};
 
 use chrono::{DateTime, Utc};
 use log::{LevelFilter, Log, Metadata, Record};
 use serde::{Deserialize, Serialize};
 use tokio::sync::broadcast;
+use wildmatch::WildMatch;
 
 /// Crate name used both as the logging target prefix for the application's own
 /// records and to decide which records the dynamic level applies to.
@@ -77,6 +81,50 @@ pub struct LogEntry {
     pub message: String,
 }
 
+#[derive(Default)]
+struct LogExclusions {
+    domains: Vec<WildMatch>,
+    messages: Vec<String>,
+}
+
+impl LogExclusions {
+    fn from_config(config: &DebugConfig) -> Self {
+        Self {
+            domains: config
+                .log_excluded_domains
+                .iter()
+                .map(|pattern| {
+                    WildMatch::new(&pattern.trim().trim_end_matches('.').to_ascii_lowercase())
+                })
+                .collect(),
+            messages: config
+                .log_excluded_messages
+                .iter()
+                .map(|message| message.trim().to_lowercase())
+                .collect(),
+        }
+    }
+
+    fn matches(&self, message: &str) -> bool {
+        if self.domains.is_empty() && self.messages.is_empty() {
+            return false;
+        }
+        let message = message.to_lowercase();
+        if self.messages.iter().any(|text| message.contains(text)) {
+            return true;
+        }
+        // Match complete hostname tokens in URLs, CONNECT authorities and
+        // free-form diagnostics. Keep '-' and '_' inside tokens so excluding
+        // example.com never suppresses not-example.com or other_example.com.
+        !self.domains.is_empty()
+            && message
+                .split(|c: char| !c.is_alphanumeric() && !".-_".contains(c))
+                .map(|host| host.trim_end_matches('.'))
+                .filter(|host| !host.is_empty())
+                .any(|host| self.domains.iter().any(|pattern| pattern.matches(host)))
+    }
+}
+
 /// Cheap-to-clone handle giving access to the live log broadcast, the retained
 /// backlog, and the runtime-adjustable application log level. Shared with the
 /// API layer so a new subscriber can be primed with recent history and the
@@ -86,9 +134,20 @@ pub struct LogHandle {
     pub sender: broadcast::Sender<LogEntry>,
     pub backlog: Arc<Mutex<VecDeque<LogEntry>>>,
     level: Arc<AtomicUsize>,
+    exclusions: Arc<RwLock<LogExclusions>>,
 }
 
 impl LogHandle {
+    fn new(initial_level: LevelFilter) -> Self {
+        let (sender, _receiver) = broadcast::channel(CHANNEL_CAPACITY);
+        Self {
+            sender,
+            backlog: Arc::new(Mutex::new(VecDeque::with_capacity(BACKLOG_CAPACITY))),
+            level: Arc::new(AtomicUsize::new(initial_level as usize)),
+            exclusions: Arc::new(RwLock::new(LogExclusions::default())),
+        }
+    }
+
     /// Snapshot of the currently retained records, oldest first.
     pub fn backlog_snapshot(&self) -> Vec<LogEntry> {
         match self.backlog.lock() {
@@ -97,10 +156,29 @@ impl LogHandle {
         }
     }
 
-    /// Changes the verbosity applied to the application's own records,
-    /// effective immediately for subsequent records.
+    /// Changes application verbosity immediately for subsequent records.
     pub fn set_level(&self, level: LevelFilter) {
         self.level.store(level as usize, Ordering::Relaxed);
+    }
+
+    /// Apply persisted logging preferences without restarting the proxy.
+    /// Previously retained matches are removed as well. The exclusion lock
+    /// serializes this with emission so an in-flight record cannot restore them.
+    pub fn configure(&self, config: &DebugConfig) -> Result<(), String> {
+        config.validate()?;
+        let next = LogExclusions::from_config(config);
+        let mut exclusions = self.exclusions.write().unwrap();
+        *exclusions = next;
+        self.set_level(config.log_level.to_level_filter());
+        if let Ok(mut backlog) = self.backlog.lock() {
+            backlog.retain(|entry| !exclusions.matches(&entry.message));
+        }
+        Ok(())
+    }
+
+    /// Recheck entries queued before a settings update when replaying/streaming.
+    pub fn is_excluded(&self, entry: &LogEntry) -> bool {
+        self.exclusions.read().unwrap().matches(&entry.message)
     }
 
     fn app_level(&self) -> LevelFilter {
@@ -164,6 +242,12 @@ impl Log for BroadcastLogger {
             return;
         }
 
+        let message = record.args().to_string();
+        let exclusions = self.handle.exclusions.read().unwrap();
+        if exclusions.matches(&message) {
+            return;
+        }
+
         if is_app_target(record.target()) {
             self.app_writer.log(record);
         } else {
@@ -174,7 +258,7 @@ impl Log for BroadcastLogger {
             now: Utc::now(),
             level: record.level().to_string(),
             target: record.target().to_string(),
-            message: record.args().to_string(),
+            message,
         });
     }
 
@@ -205,12 +289,7 @@ pub fn init(initial_level: LevelFilter) -> LogHandle {
         .parse_default_env()
         .build();
 
-    let (sender, _receiver) = broadcast::channel(CHANNEL_CAPACITY);
-    let handle = LogHandle {
-        sender,
-        backlog: Arc::new(Mutex::new(VecDeque::with_capacity(BACKLOG_CAPACITY))),
-        level: Arc::new(AtomicUsize::new(initial_level as usize)),
-    };
+    let handle = LogHandle::new(initial_level);
 
     let logger = BroadcastLogger {
         app_writer,
@@ -225,3 +304,6 @@ pub fn init(initial_level: LevelFilter) -> LogHandle {
 
     handle
 }
+
+#[cfg(test)]
+mod tests;

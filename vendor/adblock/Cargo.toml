@@ -1,0 +1,139 @@
+[package]
+edition = "2024"
+name = "adblock"
+version = "0.14.0"
+publish = false
+authors = [
+    "Anton Lazarev <alazarev@brave.com>",
+    "Andrius Aucinas",
+]
+build = false
+exclude = [
+    "*.md",
+    ".github/",
+    ".gitignore",
+    ".npmignore",
+    "data/",
+    "examples/",
+    "js/",
+    "package-lock.json",
+    "package.json",
+    "tests/",
+]
+autolib = false
+autobins = false
+autoexamples = false
+autotests = false
+autobenches = false
+description = "Native Rust module for Adblock Plus syntax (e.g. EasyList, EasyPrivacy) filter parsing and matching."
+readme = "README.md"
+license = "MPL-2.0"
+repository = "https://github.com/brave/adblock-rust/"
+
+[features]
+content-blocking = []
+css-validation = [
+    "cssparser",
+    "selectors",
+    "precomputed-hash",
+]
+debug-info = []
+default = [
+    "embedded-domain-resolver",
+    "full-regex-handling",
+    "single-thread",
+]
+embedded-domain-resolver = ["addr"]
+full-regex-handling = []
+resource-assembler = []
+single-thread = []
+
+[lib]
+name = "adblock"
+path = "src/lib.rs"
+bench = false
+
+[dependencies.addr]
+version = "0.15"
+features = ["psl"]
+optional = true
+default-features = false
+
+[dependencies.arrayvec]
+version = "0.7"
+
+[dependencies.base64]
+version = "0.23"
+
+[dependencies.bitflags]
+version = "2.13.2"
+features = ["serde"]
+
+[dependencies.cssparser]
+version = "0.35"
+optional = true
+
+[dependencies.flatbuffers]
+version = "25.12.19"
+
+[dependencies.idna]
+version = "1.0.3"
+
+[dependencies.itertools]
+version = "0.14"
+
+[dependencies.memchr]
+version = "2.8.3"
+
+[dependencies.percent-encoding]
+version = "2.1"
+
+[dependencies.precomputed-hash]
+version = "0.1"
+optional = true
+
+[dependencies.regex]
+version = "1.13.1"
+
+[dependencies.rustc-hash]
+version = "2.1"
+default-features = false
+
+[dependencies.seahash]
+version = "4.1.0"
+
+[dependencies.selectors]
+version = "0.32"
+optional = true
+
+[dependencies.serde]
+version = "1.0.229"
+features = ["derive"]
+
+[dependencies.serde_json]
+version = "1.0.154"
+
+[dependencies.thiserror]
+version = "1.0"
+
+[[test]]
+name = "legacy_harness"
+path = "tests/legacy_harness.rs"
+
+[[test]]
+name = "matching"
+path = "tests/matching.rs"
+
+[[test]]
+name = "simple_use"
+path = "tests/simple_use.rs"
+
+[dev-dependencies]
+flate2 = "1"
+mock_instant = "=0.5.1"
+sha2 = "0.11"
+url = "2.5"
+
+[lints.clippy]
+len_zero = "allow"
+uninlined_format_args = "warn"

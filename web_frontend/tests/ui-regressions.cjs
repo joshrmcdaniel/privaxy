@@ -40,12 +40,19 @@ async function fixture(browser, viewport = { width: 1280, height: 900 }) {
     const calls = [];
     const sockets = {};
     const errors = [];
-    const state = { filters: [sampleFilter('Existing list')], blocking: true, text: '! saved rules' };
+    const state = { filters: [sampleFilter('Existing list')], blocking: true, text: '! saved rules', debug: { scriptlet_console_logging: false, log_level: 'info' } };
     page.on('pageerror', error => errors.push(error.message));
-    await page.routeWebSocket('**/api/**', ws => {
+    await page.routeWebSocket('**/api/**', async ws => {
         const resource = new URL(ws.url()).pathname;
         (sockets[resource] ||= []).push(ws);
         if (resource === '/api/statistics') ws.send(JSON.stringify(statistics));
+        if (resource === '/api/history/live') {
+            let closed = false;
+            ws.onClose(() => { closed = true; });
+            const handler = handlers.get('WS /api/history/live');
+            const snapshot = handler ? await handler(ws) : historySnapshot;
+            if (!closed) ws.send(JSON.stringify({ type: 'snapshot', snapshot }));
+        }
     });
     await page.route('**/*', async route => {
         const request = route.request();
@@ -60,6 +67,10 @@ async function fixture(browser, viewport = { width: 1280, height: 900 }) {
                 result = { authenticated: true, setup_required: false, username: 'tester' };
             } else if (resource === '/api/auth/api-key') {
                 result = { api_key: 'fixture-key' };
+            } else if (resource === '/api/version') {
+                result = { version: '0.8.1', project_url: 'https://example.test/privaxy' };
+            } else if (resource === '/api/updates') {
+                result = { current_version: '0.8.1', latest_release: null, update_available: false, checked_at: 0 };
             } else if (resource === '/api/blocking-enabled') {
                 if (request.method() === 'PUT') state.blocking = request.postDataJSON();
                 result = state.blocking;
@@ -93,7 +104,8 @@ async function fixture(browser, viewport = { width: 1280, height: 900 }) {
             } else if (resource === '/api/settings/pac') {
                 result = { pac_enabled: false, pac_direct_ips: [], pac_direct_cidrs: {}, pac_direct_fqdns: [] };
             } else if (resource === '/api/settings/debug') {
-                result = { scriptlet_console_logging: false, log_level: 'info' };
+                if (request.method() === 'PUT') state.debug = request.postDataJSON();
+                result = state.debug;
             } else if (resource === '/api/settings/statistics') {
                 result = historySettings;
             } else if (resource === '/api/history') {
@@ -286,6 +298,73 @@ test('failed automatic debug saves restore the confirmed value', async f => {
     assert.equal(await f.page.locator('select').first().inputValue(), 'info');
 });
 
+test('debug log exclusions save, survive a page reload, and can be removed', async f => {
+    await f.go('/settings/debug');
+    const save = f.page.getByRole('button', { name: 'Save log exclusions' });
+    await save.waitFor();
+    assert(await save.isDisabled());
+    await f.page.getByLabel('Ignore domains in logs').fill(' example.test \n\n*.private.test');
+    await f.page.getByLabel('Ignore messages in logs').fill(' Connection reset \nHTTP session inside CONNECT');
+    await save.click();
+    await eventually(() => save.isDisabled(), 'exclusions were not saved');
+    assert.deepEqual(f.state.debug.log_excluded_domains, ['example.test', '*.private.test']);
+    assert.deepEqual(f.state.debug.log_excluded_messages, ['Connection reset', 'HTTP session inside CONNECT']);
+    await f.go('/settings/debug');
+    await eventually(async () => await f.page.getByLabel('Ignore domains in logs').inputValue() === 'example.test\n*.private.test', 'saved domains were not restored');
+    assert.equal(await f.page.getByLabel('Ignore messages in logs').inputValue(), 'Connection reset\nHTTP session inside CONNECT');
+    await f.page.getByLabel('Ignore domains in logs').fill('');
+    await f.page.getByLabel('Ignore messages in logs').fill('');
+    await save.click();
+    await eventually(async () => f.state.debug.log_excluded_domains.length === 0, 'exclusions were not removed');
+    assert.deepEqual(f.state.debug.log_excluded_messages, []);
+});
+
+test('debug exclusion save errors retain drafts and only successful saves refresh logs', async f => {
+    f.handlers.set('PUT /api/settings/debug', async () => ({ status: 422, json: { error: 'Use hostname patterns without a scheme' } }));
+    await f.go('/settings/debug');
+    await eventually(async () => f.sockets['/api/logs']?.length === 1, 'log stream did not connect');
+    f.sockets['/api/logs'][0].send(JSON.stringify({ now: '12:00:00', level: 'DEBUG', target: 'privaxy', message: 'GET https://example.test/' }));
+    await f.page.getByRole('cell', { name: 'GET https://example.test/', exact: true }).waitFor();
+    await f.page.getByLabel('Ignore domains in logs').fill('https://example.test/');
+    const save = f.page.getByRole('button', { name: 'Save log exclusions' });
+    await save.click();
+    await f.page.getByRole('alert').filter({ hasText: 'Use hostname patterns without a scheme' }).waitFor();
+    assert.equal(await f.page.getByLabel('Ignore domains in logs').inputValue(), 'https://example.test/');
+    assert(await save.isEnabled());
+    assert.equal(f.sockets['/api/logs'].length, 1);
+    f.handlers.delete('PUT /api/settings/debug');
+    await f.page.getByLabel('Ignore domains in logs').fill('example.test');
+    await save.click();
+    await eventually(async () => f.sockets['/api/logs'].length === 2, 'saved exclusions did not refresh the log stream');
+    assert.equal(await f.page.getByRole('cell', { name: 'GET https://example.test/', exact: true }).count(), 0);
+});
+
+test('debug automatic saves leave exclusion drafts unsaved', async f => {
+    await f.go('/settings/debug');
+    await f.page.getByLabel('Ignore domains in logs').fill('draft.test');
+    await f.page.getByLabel('Log level', { exact: true }).selectOption('debug');
+    await eventually(async () => f.state.debug.log_level === 'debug', 'log level was not saved');
+    assert.deepEqual(f.state.debug.log_excluded_domains, []);
+    assert.equal(await f.page.getByLabel('Ignore domains in logs').inputValue(), 'draft.test');
+    assert(await f.page.getByRole('button', { name: 'Save log exclusions' }).isEnabled());
+});
+
+test('debug exclusion edits during a save remain available for the next save', async f => {
+    f.handlers.set('PUT /api/settings/debug', async request => {
+        await delay(400);
+        f.state.debug = request.postDataJSON();
+        return '';
+    });
+    await f.go('/settings/debug');
+    await f.page.getByLabel('Ignore messages in logs').fill('first message');
+    const save = f.page.getByRole('button', { name: 'Save log exclusions' });
+    await save.click();
+    await f.page.getByLabel('Ignore messages in logs').fill('second message');
+    await eventually(() => save.isEnabled(), 'new draft was incorrectly marked saved');
+    assert.deepEqual(f.state.debug.log_excluded_messages, ['first message']);
+    assert.equal(await f.page.getByLabel('Ignore messages in logs').inputValue(), 'second message');
+});
+
 test('authentication service failures show a retry instead of a login form', async f => {
     f.handlers.set('GET /api/auth/status', async () => failure);
     await f.page.goto('http://privaxy.test/');
@@ -384,13 +463,14 @@ test('clearing history requires confirmation and reports delete failures', async
 
 test('history renders redacted rows and passes paging and filter parameters', async f => {
     const urls = [];
-    f.handlers.set('GET /api/history', request => {
+    f.handlers.set('GET /api/settings/statistics', () => ({ ...historySettings, config: { ...historySettings.config, enabled: true } }));
+    f.handlers.set('WS /api/history/live', request => {
         urls.push(new URL(request.url()));
         return { ...historySnapshot, requests: [{ ...historySnapshot.requests[0], domain: null, client: null }] };
     });
     await f.go('/history');
     await f.page.getByRole('cell', { name: 'Hidden', exact: true }).first().waitFor();
-    assert.equal(await f.page.getByRole('cell', { name: 'Hidden', exact: true }).count(), 2);
+    assert.equal(await f.page.getByRole('cell', { name: 'Hidden', exact: true }).count(), 3);
     await f.page.getByRole('button', { name: 'Older requests' }).click();
     await eventually(() => urls.some(u => u.searchParams.get('before') === '200'), 'cursor was not sent');
     await f.page.getByLabel('Request history filter').selectOption('true');
@@ -400,7 +480,8 @@ test('history renders redacted rows and passes paging and filter parameters', as
 });
 
 test('history ignores stale responses when its time range changes', async f => {
-    f.handlers.set('GET /api/history', async request => {
+    f.handlers.set('GET /api/settings/statistics', () => ({ ...historySettings, config: { ...historySettings.config, enabled: true } }));
+    f.handlers.set('WS /api/history/live', async request => {
         const hours = new URL(request.url()).searchParams.get('hours');
         if (hours === '168') await delay(500);
         return { ...historySnapshot, requests: [{ ...historySnapshot.requests[0], domain: `range-${hours}.test` }] };

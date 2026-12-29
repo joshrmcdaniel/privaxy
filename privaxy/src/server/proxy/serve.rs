@@ -1,16 +1,17 @@
 use super::doh::{self, DohAction};
 use super::gm::endpoint as gm_endpoint;
 use super::html_rewriter::Rewriter;
+use super::response;
 use super::upstream::{UpgradeClient, UpstreamClients};
 use super::userscripts::UserScriptContext;
-use super::{body_channel, boxed_incoming, empty_body, full_body, BodySender, ProxyBody};
+use super::{body_channel, boxed_incoming, empty_body, full_body, ProxyBody};
 use crate::blocker::AdblockRequester;
 use crate::configuration::DohConfig;
 use crate::statistics::Statistics;
 use crate::web_gui::events::Event;
 use adblock::blocker::BlockerResult;
 use base64::Engine;
-use futures::TryStreamExt;
+use futures::{StreamExt, TryStreamExt};
 use http::uri::{Authority, Scheme};
 use http::{HeaderMap, HeaderValue, Request, Response, StatusCode, Uri};
 use http_body_util::{BodyExt, BodyStream, Limited};
@@ -286,6 +287,22 @@ fn url_for_matching(uri: &Uri) -> String {
     }
 }
 
+/// Only accept a query change to the URL we matched. Keep the raw authority
+/// selected by the proxy (including an explicit default port and CONNECT pin).
+fn rewritten_query_url(uri: &Uri, matched: &str, rewritten: &str) -> Option<String> {
+    let (base, _) = matched.split_once('?')?;
+    let query = rewritten.strip_prefix(base)?;
+    if (!query.is_empty() && !query.starts_with('?')) || query.contains('#') {
+        return None;
+    }
+    Some(format!(
+        "{}://{}{}{query}",
+        uri.scheme_str()?,
+        uri.authority()?,
+        uri.path()
+    ))
+}
+
 #[allow(clippy::too_many_arguments)]
 pub(crate) async fn serve(
     adblock_requester: AdblockRequester,
@@ -395,8 +412,8 @@ pub(crate) async fn serve(
     let request_type = request_type_from_headers(req.headers());
 
     // Canonical URL (default port stripped) for all adblock-engine matching —
-    // see `url_for_matching`. The raw `uri` (which may carry `:443`) is still
-    // used for the actual outbound request below.
+    // see `url_for_matching`. All decisions use the original request, even
+    // when a $removeparam rule later changes the outbound query.
     let match_url = url_for_matching(&uri);
 
     // DNS-over-HTTPS policy is applied before adblock matching: a DoH endpoint
@@ -418,7 +435,8 @@ pub(crate) async fn serve(
         return Ok(get_empty_response(StatusCode::BAD_GATEWAY));
     }
 
-    let (is_request_blocked, blocker_result) = adblock_requester.is_network_url_blocked(
+    let filters = adblock_requester.snapshot();
+    let (blocker_result, candidates) = filters.match_request(
         &match_url,
         match req.headers().get(http::header::REFERER) {
             Some(referer) => referer.to_str().unwrap_or(&match_url),
@@ -427,7 +445,9 @@ pub(crate) async fn serve(
             None => &match_url,
         },
         request_type,
+        req.method().as_str(),
     );
+    let is_request_blocked = blocker_result.should_block();
 
     if statistics.should_collect() && broadcast_sender.receiver_count() > 0 {
         let _result = broadcast_sender.send(Event {
@@ -444,7 +464,11 @@ pub(crate) async fn serve(
         // adblock-rust fuses many same-option patterns into one filter and
         // reports the union as the matched filter, which can be enormous; cap
         // it so debug logs stay readable.
-        let matched_filter = blocker_result.filter.as_deref().unwrap_or("<none>");
+        let matched_filter = blocker_result
+            .filter
+            .as_ref()
+            .and_then(|info| info.raw_line.as_deref())
+            .unwrap_or("<none>");
         let matched_filter = match matched_filter.char_indices().nth(200) {
             Some((idx, _)) => format!("{}… (truncated)", &matched_filter[..idx]),
             None => matched_filter.to_string(),
@@ -466,7 +490,11 @@ pub(crate) async fn serve(
             log::debug!("Redirecting DoH request to {}: {}", upstream, uri);
             doh::redirect_url(upstream, req.method(), &uri)
         }
-        _ => req.uri().to_string(),
+        _ => blocker_result
+            .rewritten_url
+            .as_deref()
+            .and_then(|url| rewritten_query_url(&uri, &match_url, url))
+            .unwrap_or_else(|| uri.to_string()),
     };
     // A configured resolver is a separate destination and must use its usual
     // DNS/TLS checks rather than inheriting this CONNECT session's IP pin.
@@ -484,9 +512,8 @@ pub(crate) async fn serve(
         return Ok(response);
     }
 
-    let (sender, new_body) = body_channel();
-    let mut new_response = Response::new(new_body);
-
+    let allow_transform = !matches!(doh_action, DohAction::Redirect(_))
+        && response::eligible_request(req.method(), req.headers());
     let mut request_headers = req.headers().clone();
     request_headers.remove(http::header::CONNECTION);
     request_headers.remove(http::header::HOST);
@@ -514,7 +541,7 @@ pub(crate) async fn serve(
             }
         }
     }
-    let mut response = match client
+    let response = match client
         .request(req.method().clone(), outbound_url)
         .headers(request_headers)
         .body(incoming_to_reqwest_body(req.into_body()))
@@ -539,40 +566,30 @@ pub(crate) async fn serve(
 
     statistics.record_request(&uri, client_ip_address, false);
 
-    *new_response.headers_mut() = response.headers().clone();
-
-    let is_html = response
-        .headers()
-        .get(http::header::CONTENT_TYPE)
-        .and_then(|v| v.to_str().ok())
-        .map(|v| v.contains("text/html"))
-        .unwrap_or(false);
-
-    // When we rewrite HTML we need a CSP nonce so the inline <style>/<script>
-    // we append survive the page's Content-Security-Policy without us having
-    // to strip CSP entirely.
-    let csp_nonce = if is_html {
-        Some(generate_csp_nonce())
-    } else {
-        None
+    let mut prepared = match response::prepare(response, allow_transform, candidates).await {
+        Ok(response) => response,
+        Err(error) => {
+            log::warn!("Failed to read upstream response for modifiers: {error}");
+            return Ok(get_empty_response(StatusCode::BAD_GATEWAY));
+        }
     };
-
-    if let Some(nonce) = csp_nonce.as_deref() {
-        let headers = new_response.headers_mut();
-        // We append bytes to the body, and reqwest has already decoded any
-        // gzip/br/deflate, so upstream Content-Length / Content-Encoding no
-        // longer describe what we send.
-        headers.remove(http::header::CONTENT_LENGTH);
-        headers.remove(http::header::CONTENT_ENCODING);
-        augment_csp_headers(headers, nonce);
+    let (sender, new_body) = body_channel();
+    let mut new_response = Response::new(new_body);
+    *new_response.headers_mut() = prepared.headers;
+    *new_response.status_mut() = prepared.status;
+    // Share one counting guard with both HTML injection phases only when
+    // the response modifier has already counted this document.
+    let statistics = if prepared.modified && prepared.html {
+        statistics.for_response()
+    } else {
+        statistics
+    };
+    if prepared.modified {
+        statistics.increment_modified_responses();
     }
-
-    let (mut parts, new_new_body) = new_response.into_parts();
-    parts.status = response.status();
-
-    let new_response = Response::from_parts(parts, new_new_body);
-
-    if is_html {
+    if prepared.html {
+        let csp_nonce = generate_csp_nonce();
+        augment_csp_headers(new_response.headers_mut(), &csp_nonce);
         // Bounded so the whole backpressure chain holds: client ← response body
         // ← rewriter ← this channel ← upstream. Before, every hop here was
         // unbounded and the entire document buffered in memory.
@@ -585,9 +602,7 @@ pub(crate) async fn serve(
         // lookup for the page — the end-of-body pass only resolves the generic
         // class/id-indexed selectors on top of it, using the exception set
         // carried in this result.
-        let head_cosmetics = adblock_requester
-            .get_cosmetic_response(match_url.clone())
-            .await;
+        let head_cosmetics = filters.get_cosmetic_response(match_url.clone()).await;
 
         // Userscripts are matched against the same canonical URL the adblock
         // engine uses. The store is consulted per request rather than captured
@@ -626,11 +641,11 @@ pub(crate) async fn serve(
             .collect();
 
         let rewriter = Rewriter::new(
-            adblock_requester,
+            filters,
             receiver_rewriter,
             sender,
             statistics,
-            csp_nonce.expect("csp_nonce is Some whenever is_html"),
+            csp_nonce,
             head_cosmetics,
             scriptlet_debug_logging,
             matched_user_scripts,
@@ -646,34 +661,21 @@ pub(crate) async fn serve(
         // meant the browser could not start parsing — or prefetching
         // subresources — until the very last upstream byte had arrived.
         tokio::spawn(async move {
-            loop {
-                match response.chunk().await {
-                    Ok(Some(chunk)) => {
-                        if sender_rewriter.send(Ok(chunk)).await.is_err() {
-                            break;
-                        }
-                    }
-                    Ok(None) => break,
-                    Err(error) => {
-                        let _ = sender_rewriter
-                            .send(Err(std::io::Error::other(error)))
-                            .await;
-                        break;
-                    }
+            while let Some(chunk) = prepared.body.next().await {
+                if sender_rewriter.send(chunk).await.is_err() {
+                    break;
                 }
             }
         });
-
-        return Ok(new_response);
+    } else {
+        tokio::spawn(async move {
+            while let Some(chunk) = prepared.body.next().await {
+                if sender.send(chunk.map(Frame::data)).await.is_err() {
+                    break;
+                }
+            }
+        });
     }
-
-    if response.headers().contains_key(http::header::CONTENT_TYPE) {
-        tokio::spawn(write_proxied_body(response, sender));
-
-        return Ok(new_response);
-    }
-
-    tokio::spawn(write_proxied_body(response, sender));
 
     Ok(new_response)
 }
@@ -793,10 +795,10 @@ fn get_blocked_by_privaxy_response(blocker_result: BlockerResult) -> Response<Pr
         log::warn!("Unable to decode an adblock replacement resource");
     }
 
-    let filter_information = match blocker_result.filter {
-        Some(filter) => filter,
-        None => "No information".to_string(),
-    };
+    let filter_information = blocker_result
+        .filter
+        .and_then(|info| info.raw_line)
+        .unwrap_or_else(|| "No information".to_string());
 
     let mut response_body = String::from(include_str!("../../resources/head.html"));
     response_body += &include_str!("../../resources/blocked_by_privaxy.html")
@@ -813,23 +815,6 @@ fn get_empty_response(status_code: http::StatusCode) -> Response<ProxyBody> {
     *response.status_mut() = status_code;
 
     response
-}
-
-async fn write_proxied_body(mut response: reqwest::Response, sender: BodySender) {
-    loop {
-        match response.chunk().await {
-            Ok(Some(chunk)) => {
-                if sender.send(Ok(Frame::data(chunk))).await.is_err() {
-                    break;
-                }
-            }
-            Ok(None) => break,
-            Err(error) => {
-                let _ = sender.send(Err(std::io::Error::other(error))).await;
-                break;
-            }
-        }
-    }
 }
 
 /// When we receive a request to perform an upgrade, we need to initiate a bidirectional tunnel.
@@ -966,7 +951,6 @@ mod tests {
             ("image/png", &[0, 255, 16][..]),
         ] {
             let result = BlockerResult {
-                matched: true,
                 important: false,
                 redirect: Some(format!(
                     "data:{mime};base64,{}",
@@ -1055,6 +1039,29 @@ mod tests {
         );
         // Missing path defaults to "/".
         assert_eq!(strip("https://example.com:443"), "https://example.com/");
+    }
+
+    #[test]
+    fn query_rewrites_cannot_change_the_selected_destination_or_path() {
+        let uri = "https://example.test:443/a?track=x&keep=1".parse().unwrap();
+        let apply = |new| rewritten_query_url(&uri, &url_for_matching(&uri), new);
+        assert_eq!(
+            apply("https://example.test/a?keep=1").as_deref(),
+            Some("https://example.test:443/a?keep=1")
+        );
+        assert_eq!(
+            apply("https://example.test/a").as_deref(),
+            Some("https://example.test:443/a")
+        );
+        for invalid in [
+            "http://example.test/a",
+            "https://other.test/a",
+            "https://example.test:444/a",
+            "https://example.test/abc?keep=1",
+            "https://example.test/a?keep=1#fragment",
+        ] {
+            assert!(apply(invalid).is_none(), "{invalid}");
+        }
     }
 
     #[test]
