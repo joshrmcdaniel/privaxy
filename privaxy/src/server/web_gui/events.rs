@@ -1,18 +1,9 @@
-use chrono::{DateTime, Utc};
+use crate::RequestEvent;
 use futures::{SinkExt, StreamExt};
-use serde::Serialize;
 use tokio::sync::broadcast;
 use warp::ws::{Message, WebSocket};
 
-#[derive(Debug, Serialize, Clone)]
-pub struct Event {
-    pub now: DateTime<Utc>,
-    pub method: String,
-    pub url: String,
-    pub is_request_blocked: bool,
-}
-
-pub(super) async fn events(websocket: WebSocket, events_sender: broadcast::Sender<Event>) {
+pub(super) async fn events(websocket: WebSocket, events_sender: broadcast::Sender<RequestEvent>) {
     let mut events_receiver = events_sender.subscribe();
 
     let (mut tx, mut rx) = websocket.split();

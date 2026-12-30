@@ -7,8 +7,8 @@ use super::userscripts::UserScriptContext;
 use super::{body_channel, boxed_incoming, empty_body, full_body, ProxyBody};
 use crate::blocker::AdblockRequester;
 use crate::configuration::DohConfig;
+use crate::events::{publish_request, RequestEvent};
 use crate::statistics::Statistics;
-use crate::web_gui::events::Event;
 use adblock::blocker::BlockerResult;
 use base64::Engine;
 use futures::{StreamExt, TryStreamExt};
@@ -310,7 +310,7 @@ pub(crate) async fn serve(
     clients: UpstreamClients,
     authority: Authority,
     scheme: Scheme,
-    broadcast_sender: broadcast::Sender<Event>,
+    broadcast_sender: broadcast::Sender<RequestEvent>,
     statistics: Statistics,
     client_ip_address: IpAddr,
     doh_config: DohConfig,
@@ -376,14 +376,7 @@ pub(crate) async fn serve(
         let mut req = req;
         req.headers_mut().remove(http::header::PROXY_AUTHORIZATION);
         req.headers_mut().remove("proxy-connection");
-        if statistics.should_collect() && broadcast_sender.receiver_count() > 0 {
-            let _ = broadcast_sender.send(Event {
-                now: chrono::Utc::now(),
-                method: req.method().to_string(),
-                url: uri.to_string(),
-                is_request_blocked: false,
-            });
-        }
+        publish_request(&broadcast_sender, statistics.should_collect(), &req, false);
         // Forward with hyper so bodies, compression and CSP remain untouched.
         // This path skips adblock, DoH policy and all HTML/userscript injection.
         let response = if req.headers().contains_key(http::header::UPGRADE) {
@@ -421,16 +414,7 @@ pub(crate) async fn serve(
     let doh_action = doh::classify(&doh_config, req.headers(), &uri);
     if let DohAction::Block = &doh_action {
         log::debug!("Refusing DoH request: {}", uri);
-        // Events only feed the live requests view; when nobody is subscribed,
-        // building one (two Strings and a timestamp) is wasted work.
-        if statistics.should_collect() && broadcast_sender.receiver_count() > 0 {
-            let _result = broadcast_sender.send(Event {
-                now: chrono::Utc::now(),
-                method: req.method().to_string(),
-                url: req.uri().to_string(),
-                is_request_blocked: true,
-            });
-        }
+        publish_request(&broadcast_sender, statistics.should_collect(), &req, true);
         statistics.record_request(&uri, client_ip_address, true);
         return Ok(get_empty_response(StatusCode::BAD_GATEWAY));
     }
@@ -449,14 +433,12 @@ pub(crate) async fn serve(
     );
     let is_request_blocked = blocker_result.should_block();
 
-    if statistics.should_collect() && broadcast_sender.receiver_count() > 0 {
-        let _result = broadcast_sender.send(Event {
-            now: chrono::Utc::now(),
-            method: req.method().to_string(),
-            url: req.uri().to_string(),
-            is_request_blocked,
-        });
-    }
+    publish_request(
+        &broadcast_sender,
+        statistics.should_collect(),
+        &req,
+        is_request_blocked,
+    );
 
     if is_request_blocked {
         statistics.record_request(&uri, client_ip_address, true);

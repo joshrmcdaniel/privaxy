@@ -180,119 +180,25 @@ impl NetworkConfig {
         Ok(())
     }
 
-    async fn read_tls_cert(&self) -> ConfigurationResult<X509> {
-        if let Some(cert_path) = &self.tls_cert_path {
-            match fs::try_exists(cert_path).await {
-                Ok(exists) => {
-                    if !exists {
-                        return Err(NetworkConfigError::TlsCertError(
-                            "TLS cert does not exist in path".to_string(),
-                        )
-                        .into());
-                    }
-                }
-                Err(err) => {
-                    return Err(err.into());
-                }
-            };
-            if let Ok(cert) = fs::read(cert_path).await {
-                if cert.is_empty() {
-                    panic!("TLS cert is empty")
-                }
-                let pem_cert = match X509::from_pem(&cert) {
-                    Ok(key) => key,
-                    Err(err) => {
-                        panic!("Failed to parse TLS cert: {err}");
-                    }
-                };
-                Ok(pem_cert)
-            } else {
-                panic!("Failed to read TLS cert");
-            }
-        } else {
-            Err(NetworkConfigError::TlsCertError("No TLS cert in path".to_string()).into())
-        }
-    }
-
-    pub(crate) async fn write_tls_cert(&self, cert: X509) -> ConfigurationResult<()> {
-        if let Some(cert_path) = &self.tls_cert_path {
-            fs::write(cert_path, cert.to_pem().unwrap()).await?;
-            Ok(())
-        } else {
-            Err(NetworkConfigError::TlsCertError("No TLS cert in path".to_string()).into())
-        }
-    }
-
-    async fn read_tls_key(&self) -> ConfigurationResult<PKey<Private>> {
-        if let Some(key_path) = &self.tls_key_path {
-            match fs::try_exists(key_path).await {
-                Ok(exists) => {
-                    if !exists {
-                        return Err(NetworkConfigError::TlsKeyError(
-                            "TLS key does not exist in path".to_string(),
-                        )
-                        .into());
-                    }
-                }
-                Err(err) => {
-                    return Err(err.into());
-                }
-            };
-            if let Ok(cert) = fs::read(key_path).await {
-                if cert.is_empty() {
-                    panic!("TLS key is empty")
-                }
-                let pem_key = match PKey::private_key_from_pem(&cert) {
-                    Ok(key) => key,
-                    Err(err) => {
-                        panic!("Failed to parse TLS key: {err}");
-                    }
-                };
-                Ok(pem_key)
-            } else {
-                panic!("Failed to read TLS Key");
-            }
-        } else {
-            Err(NetworkConfigError::TlsKeyError("No TLS key in path".to_string()).into())
-        }
-    }
-    pub(crate) async fn write_tls_key(&self, key: PKey<Private>) -> ConfigurationResult<()> {
-        if let Some(key_path) = &self.tls_key_path {
-            fs::write(key_path, key.private_key_to_pem_pkcs8().unwrap()).await?;
-            Ok(())
-        } else {
-            Err(NetworkConfigError::TlsKeyError("No TLS key in path".to_string()).into())
-        }
-    }
-    pub(crate) async fn get_tls_cert(&self) -> ConfigurationResult<X509> {
-        match self.read_tls_cert().await {
-            Ok(cert) => Ok(cert),
-            Err(err) => {
-                log::error!("Failed to read TLS certificate: {err}");
-                Err(err)
-            }
-        }
-    }
-
     pub(crate) async fn get_tls_key(&self) -> ConfigurationResult<PKey<Private>> {
-        let key = match self.read_tls_key().await {
-            Ok(key) => Ok(key),
-            Err(err) => {
-                log::error!("Failed to read TLS key: {err}");
-                return Err(err);
-            }
-        };
-        key
+        let path = self
+            .tls_key_path
+            .as_ref()
+            .ok_or_else(|| NetworkConfigError::TlsKeyError("No TLS key path configured".into()))?;
+        Ok(PKey::private_key_from_pem(&fs::read(path).await?)?)
     }
 
-    pub(crate) async fn gen_self_signed_tls_cert(
+    async fn gen_self_signed_tls_cert(
         &self,
         ca_cert: X509,
         ca_key: PKey<Private>,
+        cert_path: &str,
     ) -> ConfigurationResult<X509> {
-        let rsa_key = openssl::rsa::Rsa::generate(2048).unwrap();
-        let private_key = PKey::from_rsa(rsa_key).unwrap();
-        self.write_tls_key(private_key.clone()).await.unwrap();
+        let key_path = self
+            .tls_key_path
+            .as_ref()
+            .ok_or_else(|| NetworkConfigError::TlsKeyError("No TLS key path configured".into()))?;
+        let private_key = PKey::from_rsa(openssl::rsa::Rsa::generate(2048)?)?;
         let fqdn = self.listen_url.clone().unwrap_or("p.p".to_string());
         let csr = build_certificate_request(&private_key, fqdn.clone());
         let cert = build_ca_signed_cert(
@@ -302,7 +208,8 @@ impl NetworkConfig {
             &ca_key,
             &private_key,
         );
-        self.write_tls_cert(cert.clone()).await.unwrap();
+        fs::write(key_path, private_key.private_key_to_pem_pkcs8()?).await?;
+        fs::write(cert_path, cert.to_pem()?).await?;
         Ok(cert)
     }
 
@@ -311,8 +218,17 @@ impl NetworkConfig {
         ca_cert: X509,
         ca_key: PKey<Private>,
     ) -> ConfigurationResult<X509> {
-        let Ok(cert) = self.get_tls_cert().await else {
-            return self.gen_self_signed_tls_cert(ca_cert, ca_key).await;
+        let path = self.tls_cert_path.as_deref().ok_or_else(|| {
+            NetworkConfigError::TlsCertError("No TLS certificate path configured".into())
+        })?;
+        // Only a missing file warrants generation. Do not overwrite a
+        // partially written or unreadable operator-supplied certificate.
+        let cert = match fs::read(path).await {
+            Ok(bytes) => X509::from_pem(&bytes)?,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                return self.gen_self_signed_tls_cert(ca_cert, ca_key, path).await;
+            }
+            Err(error) => return Err(error.into()),
         };
 
         let renew_threshold = Asn1Time::days_from_now(30)?;
@@ -332,7 +248,7 @@ impl NetworkConfig {
         }
 
         log::info!("TLS certificate is expiring; regenerating from Privaxy CA.");
-        self.gen_self_signed_tls_cert(ca_cert, ca_key).await
+        self.gen_self_signed_tls_cert(ca_cert, ca_key, path).await
     }
 
     pub(crate) fn parsed_ip_address(&self) -> IpAddr {

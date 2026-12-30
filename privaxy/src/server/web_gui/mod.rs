@@ -7,7 +7,7 @@ use crate::proxy::gm::storage::GmStorageStore;
 use crate::proxy::tls_failures::TlsFailureStore;
 use crate::proxy::userscripts::{PrivateNetworkAccess, UserScriptStore};
 use crate::statistics::Statistics;
-use crate::WEBAPP_FRONTEND_DIR;
+use include_dir::{include_dir, Dir};
 use serde::Serialize;
 use std::sync::Arc;
 use tokio::sync::Notify;
@@ -26,6 +26,7 @@ mod filterlists;
 pub(crate) mod filters;
 mod history;
 mod inclusions;
+pub(crate) mod listener;
 pub(crate) mod logs;
 mod pac;
 pub(crate) mod settings;
@@ -34,13 +35,15 @@ pub(crate) mod tls_failures;
 pub(crate) mod userscripts;
 mod version;
 
+pub const WEBAPP_FRONTEND_DIR: Dir<'_> = include_dir!("web_frontend/dist");
+
 #[derive(Debug, Serialize)]
 pub(crate) struct ApiError {
     error: String,
 }
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn get_frontend(
-    events_sender: broadcast::Sender<events::Event>,
+    events_sender: broadcast::Sender<crate::RequestEvent>,
     statistics: Statistics,
     blocker: &AdblockRequester,
     configuration_updater_sender: &Sender<Configuration>,
@@ -124,7 +127,7 @@ fn create_static_routes() -> BoxedFilter<(impl warp::Reply,)> {
 
 #[allow(clippy::too_many_arguments)]
 fn create_api_routes(
-    events_sender: broadcast::Sender<events::Event>,
+    events_sender: broadcast::Sender<crate::RequestEvent>,
     statistics: Statistics,
     blocker: &AdblockRequester,
     configuration_updater_sender: &Sender<Configuration>,

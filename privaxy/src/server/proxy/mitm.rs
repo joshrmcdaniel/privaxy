@@ -8,7 +8,7 @@ use super::{
 };
 use crate::{
     blocker::AdblockRequester, cert::CertCache, configuration::DohConfig, statistics::Statistics,
-    Event,
+    RequestEvent,
 };
 use http::uri::{Authority, Scheme};
 use http::{Method, Request, Response};
@@ -36,7 +36,7 @@ pub(crate) async fn serve_mitm_session(
     clients: UpstreamClients,
     req: Request<Incoming>,
     cert_cache: CertCache,
-    broadcast_tx: broadcast::Sender<Event>,
+    broadcast_tx: broadcast::Sender<RequestEvent>,
     statistics: Statistics,
     client_ip_address: IpAddr,
     local_exclusion_store: LocalExclusionStore,
