@@ -167,8 +167,13 @@ pub(crate) async fn serve_mitm_session(
                         };
                     }
                     // The cache key is the effective TLS identity, not the IP.
-                    let server_configuration =
-                        Arc::new(cert_cache.get(authority.clone()).await.server_configuration);
+                    let server_configuration = match cert_cache.get(authority.clone()).await {
+                        Ok(cert) => Arc::new(cert.server_configuration),
+                        Err(error) => {
+                            log::warn!("Cannot issue certificate for {authority}: {error}");
+                            return;
+                        }
+                    };
                     match tokio::time::timeout(
                         HANDSHAKE_TIMEOUT,
                         hello.into_stream(server_configuration),

@@ -100,8 +100,13 @@ impl PrivaxyHandle {
     /// lock and can recover independently of slow or failed filter downloads.
     /// The receipt covers only the filter engine.
     pub async fn reload(&self) -> Result<PendingRebuild> {
+        // Resolve the CA once for both listeners. A failed edit must not
+        // prevent other settings and filters from reloading.
+        let ca = self.reload_ca().await;
         self.0.reload.send_replace(());
-        self.filter_edit().await?.queue(Vec::new(), None)
+        let rebuild = self.filter_edit().await?.queue(Vec::new(), None)?;
+        ca?;
+        Ok(rebuild)
     }
 
     pub async fn custom_filters(&self) -> Result<String> {

@@ -373,16 +373,31 @@ you through:
 2. Selecting which filter lists to enable (you can also browse
    [filterlists.com](https://filterlists.com) from Settings → Filters).
 
-On first run, privaxy auto-generates a root CA + private key and writes
-them to its config directory. If you'd rather use your own CA, replace the
-values under `[ca]` in the config file (or upload via Settings → General)
-and restart.
+On first run, Privaxy generates a root CA and private key and stores them in
+its configuration. To replace the CA, use **Settings → General → Certificate**
+over a protected connection. **Trust the replacement CA on client devices
+before saving.** New HTTPS connections use the replacement immediately.
+Existing sessions can finish, and Privaxy renews its own web TLS certificate
+when applicable. Operator-supplied web certificates and keys stay in place.
+
+The authenticated API accepts inline PEM or server-side file paths. Supply
+exactly one of `ca_certificate` or `ca_certificate_path` and one of
+`ca_private_key` or `ca_private_key_path`. Use a matching, unencrypted key.
+Privaxy saves path references and leaves those files under your control.
+After manually changing the `[ca]` configuration or the referenced PEM
+files, send SIGHUP to reload them.
+
+| Request | Result |
+| --- | --- |
+| `POST /api/settings/ca-certificate/validate` | Checks the pair without saving or activating it. |
+| `PUT /api/settings/ca-certificate` | Returns 204 once the pair is saved and active. |
+| `GET /api/settings/ca-certificate` | Downloads the active public certificate. |
 
 ### 2. Install the root CA on your client devices
 
 Privaxy is a MITM proxy: clients must trust its root CA, otherwise every
 HTTPS site will show a certificate error. Download the CA from
-Settings → General, then install it as a trusted root on each device:
+**Dashboard → Download CA certificate** and install it as a trusted root on each device.
 
 - **Linux (Debian/Ubuntu, system-wide)**: copy the PEM to
   `/usr/local/share/ca-certificates/privaxy.crt` and run

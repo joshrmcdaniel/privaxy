@@ -35,8 +35,7 @@ pub enum Message {
     UploadCaCert(web_sys::File),
     UploadCaKey(web_sys::File),
     ValidateCertificates,
-    ValidationFailed(String),
-    ValidationSucceeded,
+    CaValidated(u64, Result<(), String>),
     CaSaveSuccess,
     UpdateTls(bool),
     UpdateGuiUrl(String),
@@ -108,7 +107,7 @@ fn doh_mode(value: &str) -> DohMode {
     }
 }
 
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Clone, Default, PartialEq)]
 struct CaConfig {
     private_key_pem: String,
     ca_cert_pem: String,
@@ -241,6 +240,7 @@ pub(crate) struct GeneralSettings {
     changes_saved: bool,
     network_settings: Option<NetworkSettings>,
     ca_config: CaConfig,
+    ca_revision: u64,
     loading: bool,
     saving: bool,
     load_error: Option<String>,
@@ -291,13 +291,8 @@ impl Component for GeneralSettings {
         ctx.link().send_message(Message::Load);
         Self {
             changes_saved: true,
-            ca_config: CaConfig {
-                private_key_pem: String::new(),
-                ca_cert_pem: String::new(),
-                ca_cert_error: None,
-                private_key_error: None,
-                dirty: false,
-            },
+            ca_config: CaConfig::default(),
+            ca_revision: 0,
             network_settings: None,
             loading: true,
             saving: false,
@@ -519,6 +514,8 @@ impl Component for GeneralSettings {
                 );
             }
             Message::ValidateCertificates => {
+                self.ca_revision += 1;
+                let revision = self.ca_revision;
                 let cert_pem = self.ca_config.ca_cert_pem.clone();
                 let key_pem = self.ca_config.private_key_pem.clone();
                 if cert_pem.is_empty() || key_pem.is_empty() {
@@ -528,39 +525,32 @@ impl Component for GeneralSettings {
                 }
                 let link = ctx.link().clone();
                 spawn_local(async move {
-                    match validateCertificate(&cert_pem, &key_pem).await {
-                        Ok(result) => {
-                            let result =
-                                JsValueSerdeExt::into_serde::<ExternCaCertificateValidation>(
-                                    &result,
-                                )
-                                .unwrap();
-                            if result.valid {
-                                link.send_message(Message::ValidationSucceeded);
-                            } else {
-                                link.send_message(Message::ValidationFailed(
-                                    result.error.unwrap_or_default(),
-                                ));
-                            }
-                        }
-                        Err(err) => {
-                            log::error!("Failed to validate certificates: {:?}", err);
-                            link.send_message(Message::ValidationFailed(format!("{:?}", err)));
-                        }
-                    }
+                    let result = match validateCertificate(&cert_pem, &key_pem).await {
+                        Ok(result) => match JsValueSerdeExt::into_serde::<
+                            ExternCaCertificateValidation,
+                        >(&result)
+                        {
+                            Ok(result) if result.valid => Ok(()),
+                            Ok(result) => Err(result.error.unwrap_or_default()),
+                            Err(_) => Err("Unexpected CA validation response".into()),
+                        },
+                        Err(_) => Err("Could not validate the CA".into()),
+                    };
+                    link.send_message(Message::CaValidated(revision, result));
                 });
             }
-            Message::ValidationFailed(err) => {
-                log::error!("{}", err);
-                self.ca_config.private_key_error = Some(err.clone());
-                self.ca_config.ca_cert_error = Some(err);
-            }
-            Message::ValidationSucceeded => {
-                self.ca_config.ca_cert_error = None;
-                self.ca_config.private_key_error = None;
+            Message::CaValidated(revision, result) => {
+                // A response can arrive after a later edit or a successful save.
+                if revision != self.ca_revision {
+                    return false;
+                }
+                let error = result.err();
+                self.ca_config.private_key_error = error.clone();
+                self.ca_config.ca_cert_error = error;
             }
             Message::CaSaveSuccess => {
-                self.ca_config.dirty = false;
+                self.ca_revision += 1;
+                self.ca_config = CaConfig::default();
             }
         }
         true
@@ -710,6 +700,9 @@ impl Component for GeneralSettings {
                             SettingCategories::Certificate(ca_config) => {
                                 html! {
                                     <>
+                                    <p class="py-3 text-sm text-gray-700">
+                                        {"Saving changes the signing CA for new connections immediately. Trust the new CA on your devices first. Only upload a private key over a secure connection."}
+                                    </p>
                                     { render_certificate_setting(
                                         "CA Certificate",
                                         ca_config.ca_cert_pem.clone(),
@@ -810,6 +803,7 @@ fn render_certificate_setting(
                 <div class="settings-field-control">
                     <textarea
                         aria-label={setting_name.to_string()} value={value}
+                        autocomplete="off" spellcheck="false"
                         class="shadow-sm appearance-none border rounded-sm w-full py-2 px-3 text-gray-700 leading-tight focus:outline-hidden focus:shadow-outline"
                         oninput={oninput}
                     />
@@ -824,6 +818,7 @@ fn render_certificate_setting(
                     onchange={Callback::from(move |e: Event| {
                         let input: web_sys::HtmlInputElement = e.target_unchecked_into();
                         if let Some(file) = input.files().and_then(|files| files.get(0)) {
+                            input.set_value("");
                             onupload.emit(file);
                         }
                     })}

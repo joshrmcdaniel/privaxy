@@ -290,6 +290,32 @@ test('general settings recover from non-JSON save errors', async f => {
     assert(await saveButton(f.page).isEnabled());
 });
 
+test('CA validation is read-only and successful replacement clears both PEM fields', async f => {
+    const put = 'PUT /api/settings/ca-certificate';
+    const validate = 'POST /api/settings/ca-certificate/validate';
+    f.handlers.set(validate, () => ({ status: 204, body: '' }));
+    f.handlers.set(put, () => ({ status: 500, json: { error: 'Could not save configuration' } }));
+    await f.go('/settings/general');
+    const cert = f.page.getByLabel('CA Certificate', { exact: true });
+    const key = f.page.getByLabel('CA Certificate Key', { exact: true });
+    await cert.fill('fixture cert');
+    await key.fill('fixture key');
+    await eventually(() => f.calls.some(call => call.key === validate), 'CA validation missing');
+    assert(!f.calls.some(call => call.key === put));
+    await saveButton(f.page).click();
+    await f.page.getByRole('alert').filter({ hasText: 'Could not save configuration' }).waitFor();
+    assert.equal(await key.inputValue(), 'fixture key');
+    f.handlers.set(put, () => ({ status: 204, body: '' }));
+    await saveButton(f.page).click();
+    await f.page.getByText('Changes saved', { exact: true }).waitFor();
+    assert.equal(await key.inputValue(), '');
+    assert.equal(await cert.inputValue(), '');
+    assert(await saveButton(f.page).isDisabled());
+    assert.deepEqual(JSON.parse(f.calls.find(call => call.key === put).body),
+        { ca_certificate: 'fixture cert', ca_private_key: 'fixture key' });
+    assert(!f.calls.some(call => call.key === 'PUT /api/settings/network'));
+});
+
 test('clearing the GUI URL sends an empty string and leaves other settings out of the update', async f => {
     const network = { bind_addr: '127.0.0.1', proxy_port: 8100, web_port: 8200, tls: false, doh: { mode: 'off' } };
     f.handlers.set('GET /api/settings/network', () => ({

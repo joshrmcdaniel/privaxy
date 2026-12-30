@@ -1,5 +1,4 @@
 //! Compose the standard services and own the process signal handlers.
-use crate::cert::CertCache;
 use crate::gui_url::WebGuiUrl;
 use crate::runtime::{bind_ip, initialize, Runtime, Startup};
 use crate::{proxy, web_gui, PrivaxyServer};
@@ -57,7 +56,7 @@ async fn supervise(startup: Startup) -> Result<(), String> {
                 let handle = crate::PrivaxyHandle::new(runtime.clone());
                 tokio::spawn(async move {
                     if let Err(error) = handle.reload().await {
-                        log::error!("Keeping previous filters on SIGHUP: {error}");
+                        log::error!("SIGHUP reload failed: {error}");
                     }
                 });
             }
@@ -84,8 +83,6 @@ async fn supervise(startup: Startup) -> Result<(), String> {
 async fn run_proxy(startup: Startup) {
     let Startup {
         runtime,
-        mut ca_certificate,
-        ca_private_key,
         initial_filters_ready,
         mut proxy_reload,
     } = startup;
@@ -94,7 +91,6 @@ async fn run_proxy(startup: Startup) {
         log::error!("Initial filter loading failed; the proxy has not started");
         return;
     }
-    let mut cert_cache = CertCache::new(ca_certificate.clone(), ca_private_key);
     let mut config = runtime.configuration().await;
     loop {
         let mut next = None;
@@ -112,26 +108,17 @@ async fn run_proxy(startup: Startup) {
                 let _ = proxy_reload.changed().await;
                 next = runtime.reload_proxy_settings().await;
             };
-            proxy::listener::serve(&runtime, &config, &cert_cache, address, Some(gui), prepare)
-                .await;
+            proxy::listener::serve(
+                &runtime,
+                &config,
+                &runtime.certificates,
+                address,
+                Some(gui),
+                prepare,
+            )
+            .await;
         }
         let Some(updated) = next else { continue };
         config = updated;
-        // A broken CA edit must not discard a working certificate cache.
-        match (
-            config.ca.get_ca_certificate().await,
-            config.ca.get_ca_private_key().await,
-        ) {
-            (Ok(cert), Ok(key)) => match ca_certificate.public_key() {
-                Ok(current) if key.public_eq(&current) => {}
-                _ => {
-                    ca_certificate = cert.clone();
-                    cert_cache = CertCache::new(cert, key);
-                }
-            },
-            _ => log::error!(
-                "Keeping the previous CA: the configured certificate or key could not be read"
-            ),
-        }
     }
 }
