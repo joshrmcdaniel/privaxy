@@ -1,7 +1,7 @@
 use super::client_hello::{read_client_hello, HANDSHAKE_TIMEOUT};
 use super::tls_failures::TlsFailureStore;
-use super::upstream::UpstreamClients;
 use super::userscripts::UserScriptContext;
+use super::{address::ProxyAddress, upstream::UpstreamClients};
 use super::{
     empty_body, exclusions::LocalExclusionStore, serve::serve, ProxyBody,
     MAX_HTTP2_HEADER_LIST_SIZE,
@@ -86,7 +86,14 @@ pub(crate) async fn serve_mitm_session(
                 // Bypass before looking at any payload. This also preserves
                 // server-first protocols. Port 853 is DNS-over-TLS, never HTTP:
                 // keep its end-to-end TLS and DNS framing completely opaque.
-                let _ = tunnel(&mut upgraded, &destination, &raw_authority, &[]).await;
+                let _ = tunnel(
+                    &mut upgraded,
+                    &destination,
+                    &raw_authority,
+                    &[],
+                    &clients.proxy,
+                )
+                .await;
                 return;
             }
 
@@ -114,7 +121,14 @@ pub(crate) async fn serve_mitm_session(
                         &authority,
                         &raw_authority,
                     ) {
-                        let _ = tunnel(&mut upgraded, &destination, &raw_authority, &[]).await;
+                        let _ = tunnel(
+                            &mut upgraded,
+                            &destination,
+                            &raw_authority,
+                            &[],
+                            &clients.proxy,
+                        )
+                        .await;
                         return;
                     }
                     (Either::Left(upgraded), Scheme::HTTP)
@@ -145,7 +159,14 @@ pub(crate) async fn serve_mitm_session(
                         &authority,
                         &raw_authority,
                     ) {
-                        let _ = tunnel(&mut hello.io, &destination, &raw_authority, &prefix).await;
+                        let _ = tunnel(
+                            &mut hello.io,
+                            &destination,
+                            &raw_authority,
+                            &prefix,
+                            &clients.proxy,
+                        )
+                        .await;
                         return;
                     }
                     if authority != destination {
@@ -257,7 +278,7 @@ pub(crate) async fn serve_mitm_session(
         // bytes at the TCP level instead, the same way excluded CONNECT hosts
         // are tunneled. WebSockets need the origin's handshake headers, so they
         // use the ordinary upgrade bridge instead of this fabricated response.
-        tunnel_http_upgrade(req, authority).await
+        tunnel_http_upgrade(req, authority, clients.proxy).await
     } else {
         // The request is not of method `CONNECT`. Therefore,
         // this request is for an HTTP resource.
@@ -349,6 +370,7 @@ fn is_opaque_upgrade(headers: &http::HeaderMap) -> bool {
 async fn tunnel_http_upgrade(
     req: Request<Incoming>,
     authority: Authority,
+    proxy: ProxyAddress,
 ) -> Result<Response<ProxyBody>, hyper::Error> {
     // Build the origin-form request head before `req` is moved into the task.
     let path = req
@@ -372,7 +394,7 @@ async fn tunnel_http_upgrade(
     // The bridge runs detached: `hyper::upgrade::on` only resolves once we have
     // returned the `101` below, so awaiting it here would deadlock.
     tokio::spawn(async move {
-        match bridge_http_upgrade(req, head, &authority).await {
+        match bridge_http_upgrade(req, head, &authority, &proxy).await {
             Ok(()) => log::debug!("HTTP-upgrade tunnel closed for {}", authority),
             Err(e) => log::warn!("HTTP-upgrade tunnel for {} failed: {}", authority, e),
         }
@@ -398,6 +420,7 @@ async fn bridge_http_upgrade(
     req: Request<Incoming>,
     head: String,
     authority: &Authority,
+    proxy: &ProxyAddress,
 ) -> std::io::Result<()> {
     let host = authority.host();
     // Proxied `http://` authorities carry no port; default to 80.
@@ -409,6 +432,7 @@ async fn bridge_http_upgrade(
     // `TokioIo` bridges hyper 1.0's `Upgraded` to tokio's IO traits.
     let mut client = TokioIo::new(upgraded);
     let mut upstream = TcpStream::connect((host, port)).await?;
+    proxy.check(upstream.peer_addr()?)?;
     let _ = upstream.set_nodelay(true);
     upstream.write_all(head.as_bytes()).await?;
 
@@ -456,6 +480,7 @@ async fn tunnel(
     authority: &Authority,
     raw_authority: &Authority,
     prefix: &[u8],
+    proxy: &ProxyAddress,
 ) -> std::io::Result<()> {
     let mut server = match TcpStream::connect((
         authority.host().trim_matches(['[', ']']),
@@ -479,6 +504,7 @@ async fn tunnel(
         }
     };
 
+    proxy.check(server.peer_addr()?)?;
     let _ = server.set_nodelay(true);
     log::debug!("Started tunneling host: {}", authority);
     server.write_all(prefix).await?;
@@ -601,6 +627,28 @@ mod connect_tests;
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn raw_tunnels_refuse_the_listener_before_writing_the_prefix() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let authority: Authority = address.to_string().parse().unwrap();
+        let proxy = ProxyAddress::default();
+        proxy.set(address, false);
+        let (mut client, _other) = tokio::io::duplex(32);
+        let result = tokio::time::timeout(
+            std::time::Duration::from_secs(3),
+            tunnel(&mut client, &authority, &authority, b"prefix", &proxy),
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            result.unwrap_err().kind(),
+            std::io::ErrorKind::PermissionDenied
+        );
+        let (mut peer, _) = listener.accept().await.unwrap();
+        assert_eq!(peer.read(&mut [0; 1]).await.unwrap(), 0);
+    }
 
     #[tokio::test]
     async fn connect_detection_preserves_http_and_tls_read_ahead() {

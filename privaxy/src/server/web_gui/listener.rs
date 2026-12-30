@@ -1,6 +1,6 @@
 //! Web UI and HTTP API listener, including optional TLS termination.
 use crate::cert::{CertCache, PreparedWeb};
-use crate::runtime::{bind_ip, bind_listener, Runtime};
+use crate::runtime::{bind_ip, bind_listener, Runtime, WebEndpoint};
 use hyper_util::rt::{TokioExecutor, TokioIo};
 use hyper_util::server::conn::auto;
 use hyper_util::server::graceful::GracefulShutdown;
@@ -19,7 +19,7 @@ pub(crate) async fn run(runtime: Arc<Runtime>) {
             continue;
         };
         // Drain this generation before attempting to bind the same port.
-        serve_frontend(frontend, addr, tls, reload).await;
+        serve_frontend(frontend, addr, tls, &runtime.web_endpoint, reload).await;
         log::info!("Stopping Privaxy frontend");
     }
 }
@@ -67,6 +67,7 @@ async fn serve_frontend<F, S>(
     frontend: F,
     addr: SocketAddr,
     certificates: Option<CertCache>,
+    endpoint: &std::sync::RwLock<Option<WebEndpoint>>,
     shutdown: S,
 ) where
     F: warp::Filter + Clone + Send + Sync + 'static,
@@ -78,6 +79,10 @@ async fn serve_frontend<F, S>(
     let Some(listener) = bind_listener("web GUI", addr, &mut shutdown).await else {
         return;
     };
+    *endpoint.write().unwrap() = Some(WebEndpoint {
+        address: addr,
+        tls: certificates.is_some(),
+    });
     let scheme = if certificates.is_some() {
         "https"
     } else {
@@ -142,5 +147,6 @@ async fn serve_frontend<F, S>(
         }
     }
 
+    *endpoint.write().unwrap() = None;
     graceful.shutdown().await;
 }

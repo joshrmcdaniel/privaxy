@@ -12,10 +12,7 @@ pub(super) fn create_routes(handle: PrivaxyHandle) -> BoxedFilter<(impl Reply,)>
 }
 
 async fn render_pac(handle: PrivaxyHandle) -> Result<impl Reply, warp::Rejection> {
-    let script = handle.hosted_pac().await.map_err(|err| {
-        log::error!("PAC: {err}");
-        warp::reject()
-    })?;
+    let script = handle.hosted_pac();
     let response = http::Response::builder();
     Ok(match script {
         Some(body) => response
@@ -28,6 +25,6 @@ async fn render_pac(handle: PrivaxyHandle) -> Result<impl Reply, warp::Rejection
         None => response
             .status(http::StatusCode::NOT_FOUND)
             .header(http::header::CONTENT_TYPE, "text/plain")
-            .body(String::new()),
+            .body(bytes::Bytes::new()),
     })
 }

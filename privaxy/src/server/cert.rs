@@ -21,16 +21,20 @@ use openssl::{
 use rustls::pki_types::{CertificateDer, PrivateKeyDer};
 use rustls::ServerConfig;
 use std::{
-    net::{IpAddr, SocketAddr},
+    net::IpAddr,
     sync::{Arc, RwLock},
     time::{SystemTime, UNIX_EPOCH},
 };
 use tokio::sync::Mutex;
-use tokio_rustls::TlsAcceptor;
 use uluru::LRUCache;
+#[cfg(feature = "web")]
+use {std::net::SocketAddr, tokio_rustls::TlsAcceptor};
 
+#[cfg(feature = "web")]
 mod web;
+#[cfg(feature = "web")]
 pub(crate) use web::PreparedWeb;
+#[cfg(feature = "web")]
 use web::WebTlsSettings;
 
 const MAX_CACHED_CERTIFICATES: usize = 1_000;
@@ -171,6 +175,7 @@ impl Signer {
 
 struct Active {
     signer: Arc<Signer>,
+    #[cfg(feature = "web")]
     web: Option<(WebTlsSettings, TlsAcceptor)>,
 }
 
@@ -182,7 +187,11 @@ pub struct CertCache(Arc<RwLock<Active>>);
 impl CertCache {
     pub async fn new(ca: CaPair) -> Result<Self, Error> {
         let signer = Signer::prepare(ca).await?;
-        Ok(Self(Arc::new(RwLock::new(Active { signer, web: None }))))
+        Ok(Self(Arc::new(RwLock::new(Active {
+            signer,
+            #[cfg(feature = "web")]
+            web: None,
+        }))))
     }
 
     pub fn ca(&self) -> CaPair {
@@ -198,6 +207,7 @@ impl CertCache {
         valid.then_some(()).ok_or(CaError::InvalidIssuer)
     }
 
+    #[cfg(feature = "web")]
     pub fn web_settings(&self) -> Option<WebTlsSettings> {
         self.0
             .read()
@@ -207,6 +217,7 @@ impl CertCache {
             .map(|(settings, _)| settings.clone())
     }
 
+    #[cfg(feature = "web")]
     pub fn web(&self, addr: SocketAddr) -> Option<TlsAcceptor> {
         self.0
             .read()
@@ -217,13 +228,19 @@ impl CertCache {
             .map(|(_, tls)| tls.clone())
     }
 
+    #[cfg(feature = "web")]
     pub fn set_web(&self, web: Option<(WebTlsSettings, TlsAcceptor)>) {
         self.0.write().unwrap().web = web;
     }
 
-    pub fn activate(&self, signer: Arc<Signer>, web: Option<(WebTlsSettings, TlsAcceptor)>) {
+    pub fn activate(
+        &self,
+        signer: Arc<Signer>,
+        #[cfg(feature = "web")] web: Option<(WebTlsSettings, TlsAcceptor)>,
+    ) {
         let mut active = self.0.write().unwrap();
         let previous = std::mem::replace(&mut active.signer, signer);
+        #[cfg(feature = "web")]
         if web.is_some() {
             active.web = web;
         }

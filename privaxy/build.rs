@@ -142,7 +142,7 @@ fn build_scriptlet_resources(manifest_dir: &Path, out_dir: &Path) {
     // Allow cross-compile environments without Node (e.g. the cross-rs MIPS
     // container) to skip the Node preprocessing step by dropping a pre-built
     // JSON at a known workspace-relative path. CI generates this artifact in
-    // the host-side build_frontend job and downloads it before cross-building.
+    // the host-side build_scriptlets job and downloads it before cross-building.
     let prebuilt = manifest_dir.join("prebuilt/scriptlets-resources.json");
     println!("cargo:rerun-if-changed={}", prebuilt.display());
     if prebuilt.exists() {

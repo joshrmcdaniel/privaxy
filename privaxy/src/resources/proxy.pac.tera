@@ -7,7 +7,7 @@ function FindProxyForURL(url, host) {
 {%- if ips | length > 0 %}
     var myIp = myIpAddress();
     {%- for ip in ips %}
-    if (myIp === "{{ ip }}") return "DIRECT";
+    if (myIp === {{ ip | json_encode() | safe }}) return "DIRECT";
     {%- endfor %}
 {%- endif %}
 {%- if cidrs | length > 0 or fqdns | length > 0 %}
@@ -16,20 +16,23 @@ function FindProxyForURL(url, host) {
 {%- if cidrs | length > 0 %}
     if (hostIsIp) {
     {%- for ip, netmask in cidrs %}
-        if (isInNet(host, "{{ ip }}", "{{ netmask }}")) return "DIRECT";
+        if (isInNet(host, {{ ip | json_encode() | safe }}, {{ netmask | json_encode() | safe }})) return "DIRECT";
     {%- endfor %}
     }
 {%- endif %}
 {%- if fqdns | length > 0 %}
     if (!hostIsIp) {
+        var domain = host.replace(/\.$/, "");
         var directDomains = [
         {%- for fqdn in fqdns %}
-            "{{ fqdn }}",
+            {{ fqdn | json_encode() | safe }},
         {%- endfor %}
         ];
         for (var i = 0; i < directDomains.length; i++) {
             var d = directDomains[i];
-            if (host === d || dnsDomainIs(host, "." + d)) return "DIRECT";
+            if (d.charAt(0) === ".") {
+                if (dnsDomainIs(domain, d)) return "DIRECT";
+            } else if (domain === d || dnsDomainIs(domain, "." + d)) return "DIRECT";
         }
     }
 {%- endif %}
@@ -49,5 +52,5 @@ function FindProxyForURL(url, host) {
     }
     if (!included) return "DIRECT";
 {%- endif %}
-    return "PROXY {{ proxy_host }}";
+    return {{ proxy_host | json_encode() | safe }};
 }

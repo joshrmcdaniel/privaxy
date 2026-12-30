@@ -19,7 +19,7 @@
 use crate::configuration::DebugConfig;
 use std::collections::VecDeque;
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex, RwLock};
+use std::sync::{Arc, Mutex, MutexGuard, RwLock};
 
 use chrono::{DateTime, Utc};
 use log::{LevelFilter, Log, Metadata, Record};
@@ -114,12 +114,20 @@ impl LogHandle {
         }
     }
 
+    fn lock_backlog(&self) -> MutexGuard<'_, VecDeque<LogEntry>> {
+        self.backlog.lock().unwrap_or_else(|err| err.into_inner())
+    }
+
     /// Snapshot of the currently retained records, oldest first.
     pub fn backlog_snapshot(&self) -> Vec<LogEntry> {
-        match self.backlog.lock() {
-            Ok(backlog) => backlog.iter().cloned().collect(),
-            Err(poisoned) => poisoned.get_ref().iter().cloned().collect(),
-        }
+        self.lock_backlog().iter().cloned().collect()
+    }
+
+    /// Take the snapshot and subscribe under the same lock used by record().
+    /// A concurrent entry belongs to exactly one side of the handoff.
+    pub(crate) fn subscribe_with_backlog(&self) -> (Vec<LogEntry>, broadcast::Receiver<LogEntry>) {
+        let backlog = self.lock_backlog();
+        (backlog.iter().cloned().collect(), self.sender.subscribe())
     }
 
     /// Changes application verbosity immediately for subsequent records.
@@ -136,9 +144,8 @@ impl LogHandle {
         let mut exclusions = self.exclusions.write().unwrap();
         *exclusions = next;
         self.set_level(config.log_level.to_level_filter());
-        if let Ok(mut backlog) = self.backlog.lock() {
-            backlog.retain(|entry| !exclusions.matches(&entry.message));
-        }
+        self.lock_backlog()
+            .retain(|entry| !exclusions.matches(&entry.message));
         Ok(())
     }
 
@@ -152,14 +159,12 @@ impl LogHandle {
     }
 
     fn record(&self, entry: LogEntry) {
-        if let Ok(mut backlog) = self.backlog.lock() {
-            if backlog.len() == BACKLOG_CAPACITY {
-                backlog.pop_front();
-            }
-            backlog.push_back(entry.clone());
+        let mut backlog = self.lock_backlog();
+        if backlog.len() == BACKLOG_CAPACITY {
+            backlog.pop_front();
         }
-        // A send error only means there are no live subscribers; the backlog
-        // still captured the record, so the error is intentionally ignored.
+        backlog.push_back(entry.clone());
+        // Keep the lock through the nonblocking send, even for an empty feed.
         let _ = self.sender.send(entry);
     }
 }

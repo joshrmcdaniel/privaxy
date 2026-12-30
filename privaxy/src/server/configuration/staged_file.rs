@@ -47,12 +47,14 @@ impl StagedFile {
     }
 
     /// Install a newly generated key without replacing an existing file.
+    #[cfg(feature = "web")]
     pub async fn publish_new(self) -> io::Result<()> {
         fs::hard_link(&self.temporary, &self.target).await
     }
 
     /// A web certificate may also be managed by an external service. Detect
     /// a replacement made while we were preparing a new signing identity.
+    #[cfg(feature = "web")]
     pub async fn publish_if_unchanged(self, previous: Option<&[u8]>) -> io::Result<()> {
         let Some(previous) = previous else {
             return self.publish_new().await;

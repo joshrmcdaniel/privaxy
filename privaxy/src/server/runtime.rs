@@ -5,6 +5,7 @@ use crate::configuration::{
 };
 use crate::logging::{self, LogHandle};
 use crate::proxy::{
+    address::ProxyAddress,
     exclusions::LocalExclusionStore,
     gm::storage::GmStorageStore,
     tls_failures::TlsFailureStore,
@@ -39,6 +40,11 @@ pub struct PrivaxyServer {
 
 pub(crate) struct Runtime {
     pub server: PrivaxyServer,
+    pub headless: bool,
+    pub pac: crate::management::pac::PacStore,
+    pub proxy_address: ProxyAddress,
+    #[cfg(feature = "web")]
+    pub web_endpoint: RwLock<Option<WebEndpoint>>,
     pub certificates: crate::cert::CertCache,
     pub client: reqwest::Client,
     pub blocker: AdblockRequester,
@@ -55,20 +61,38 @@ pub(crate) struct Runtime {
     last_good: std::sync::Mutex<Arc<Configuration>>,
 }
 
+#[cfg(feature = "web")]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct WebEndpoint {
+    pub address: SocketAddr,
+    pub tls: bool,
+}
+
 /// Only the proxy task needs the one-shot readiness barrier.
 pub(crate) struct Startup {
     pub runtime: Arc<Runtime>,
+    pub control: Option<crate::control::Control>,
     pub initial_filters_ready: oneshot::Receiver<()>,
     pub proxy_reload: watch::Receiver<()>,
 }
 
-pub(crate) async fn initialize() -> Result<Startup, String> {
+pub(crate) async fn initialize(headless: bool) -> Result<Startup, String> {
     crate::install_tls_provider();
     let log_handle = logging::init(logging::LogLevel::default().to_level_filter());
-    let client = http_client_builder().build().map_err(|e| e.to_string())?;
+    let bind_override = std::env::var("PRIVAXY_IP_ADDRESS")
+        .ok()
+        .map(|value| value.parse::<IpAddr>())
+        .transpose()
+        .map_err(|_| "Invalid PRIVAXY_IP_ADDRESS".to_string())?;
+    let control = crate::control::Control::open(headless).await?;
+    let proxy_address = ProxyAddress::default();
+    let client = http_client_builder(proxy_address.clone())
+        .build()
+        .map_err(|e| e.to_string())?;
     let config = Configuration::read_from_home()
         .await
         .map_err(|e| format!("Unable to read configuration: {e}"))?;
+    validate_proxy_address(&config.network)?;
     log_handle.configure(&config.debug)?;
 
     let ca = config
@@ -113,6 +137,11 @@ pub(crate) async fn initialize() -> Result<Startup, String> {
     };
     let runtime = Arc::new(Runtime {
         server,
+        headless,
+        pac: crate::management::pac::PacStore::new(&config, headless, bind_override),
+        proxy_address,
+        #[cfg(feature = "web")]
+        web_endpoint: RwLock::new(None),
         certificates,
         client,
         blocker,
@@ -131,6 +160,7 @@ pub(crate) async fn initialize() -> Result<Startup, String> {
     let initial_filters_ready = updater.start(&runtime, config);
     Ok(Startup {
         runtime,
+        control,
         initial_filters_ready,
         proxy_reload,
     })
@@ -142,6 +172,10 @@ impl Runtime {
     async fn read_configuration(&self) -> Option<Arc<Configuration>> {
         match Configuration::read_from_home().await {
             Ok(config) => {
+                if let Err(error) = validate_proxy_address(&config.network) {
+                    log::error!("Keeping previous proxy settings: {error}");
+                    return None;
+                }
                 let config = Arc::new(config);
                 *self.last_good.lock().unwrap() = config.clone();
                 Some(config)
@@ -162,6 +196,16 @@ impl Runtime {
         self.read_configuration()
             .await
             .unwrap_or_else(|| self.last_good.lock().unwrap().clone())
+    }
+
+    /// The web listener can start and rebind before the first proxy engine
+    /// is ready. Publish the download policy before waking either listener.
+    pub async fn request_reload(&self) {
+        let _guard = self.server.configuration_save_lock.lock().await;
+        if let Some(config) = self.read_configuration().await {
+            self.pac.refresh(&config);
+        }
+        self.reload.send_replace(());
     }
 
     /// The API updates these stores in place. A SIGHUP must also apply file
@@ -197,6 +241,16 @@ impl Runtime {
         userscripts::reload_userscripts(&server.user_script_store, &config, &self.client).await;
         Some(config)
     }
+}
+
+fn validate_proxy_address(network: &NetworkConfig) -> Result<(), String> {
+    if network.proxy_port == 0
+        || (std::env::var_os("PRIVAXY_IP_ADDRESS").is_none()
+            && network.bind_addr.parse::<IpAddr>().is_err())
+    {
+        return Err("Invalid proxy bind address or port".into());
+    }
+    Ok(())
 }
 
 pub(crate) fn bind_ip(network: &NetworkConfig) -> IpAddr {

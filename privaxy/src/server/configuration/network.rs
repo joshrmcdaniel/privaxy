@@ -1,4 +1,3 @@
-use regex::Regex;
 use serde::{Deserialize, Serialize};
 use serde_with::serde_as;
 use std::collections::BTreeMap;
@@ -41,6 +40,14 @@ pub struct NetworkConfig {
     /// Serve a proxy auto-config (PAC) file at `/proxy.pac`.
     #[serde(default)]
     pub pac_enabled: bool,
+    #[serde(default, skip_serializing_if = "PacServeMode::is_web")]
+    pub pac_serve_mode: PacServeMode,
+    /// Trusted client IPs or CIDRs for downloads on the proxy listener.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub pac_allowed_clients: Vec<String>,
+    /// Additional local DNS names accepted in direct PAC requests.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub pac_host_aliases: Vec<String>,
     /// Host:port advertised to PAC clients. Falls back to
     /// `{bind_addr}:{proxy_port}` when unset.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -53,7 +60,8 @@ pub struct NetworkConfig {
     /// proxy (rendered as `isInNet(host, subnet, netmask)`).
     #[serde(default)]
     pub pac_direct_cidrs: BTreeMap<String, String>,
-    /// FQDNs (and their subdomains) that bypass the proxy.
+    /// Domains and their subdomains that bypass the proxy. A leading
+    /// `*.` or `.` limits the rule to subdomains.
     #[serde(default)]
     pub pac_direct_fqdns: Vec<String>,
     /// DNS-over-HTTPS interception policy. See [`DohConfig`].
@@ -61,7 +69,7 @@ pub struct NetworkConfig {
     pub doh: DohConfig,
 }
 
-pub use privaxy_types::settings::{DohConfig, DohMode};
+pub use privaxy_types::settings::{DohConfig, DohMode, PacServeMode};
 
 #[derive(Error, Debug)]
 pub enum NetworkConfigError {
@@ -105,8 +113,7 @@ impl NetworkConfig {
             )
             .into());
         };
-        let addr_regex = Regex::new(r"^((25[0-5]|(2[0-4]|1\d|[1-9]|)\d)\.?\b){4}$");
-        if !addr_regex.unwrap().is_match(&self.bind_addr) {
+        if self.bind_addr.parse::<IpAddr>().is_err() {
             return Err(NetworkConfigError::BindAddressError(
                 format!("Invalid bind address: {}", self.bind_addr).to_string(),
             )

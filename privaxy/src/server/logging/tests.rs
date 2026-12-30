@@ -147,6 +147,43 @@ fn exclusions_gate_stderr_backlog_and_broadcast_at_every_level() {
 }
 
 #[test]
+fn concurrent_subscriptions_receive_each_record_once_in_order() {
+    let handle = LogHandle::new(LevelFilter::Info);
+    let record = |index: usize| {
+        handle.record(LogEntry {
+            now: Utc::now(),
+            level: "INFO".into(),
+            target: "fixture".into(),
+            message: index.to_string(),
+        })
+    };
+    // Stay within both ring capacities so any gap or duplicate is a bug.
+    record(0);
+    let start = std::sync::Barrier::new(2);
+    let feeds = std::thread::scope(|scope| {
+        scope.spawn(|| {
+            start.wait();
+            for i in 1..CHANNEL_CAPACITY {
+                record(i);
+            }
+        });
+        start.wait();
+        (0..32)
+            .map(|_| handle.subscribe_with_backlog())
+            .collect::<Vec<_>>()
+    });
+    record(CHANNEL_CAPACITY);
+    for (snapshot, mut receiver) in feeds {
+        let live = std::iter::from_fn(|| receiver.try_recv().ok());
+        let mut entries = snapshot.into_iter().chain(live);
+        for index in 0..=CHANNEL_CAPACITY {
+            assert_eq!(entries.next().unwrap().message, index.to_string());
+        }
+        assert!(entries.next().is_none());
+    }
+}
+
+#[test]
 fn live_updates_prune_backlog_and_recheck_queued_records() {
     let (logger, _) = logger();
     let mut receiver = logger.handle.sender.subscribe();

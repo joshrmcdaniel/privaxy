@@ -25,6 +25,8 @@ impl Fixture {
         fs::DirBuilder::new().mode(0o700).create(&home).unwrap();
         let fixture = Self { home, server: None };
         std::env::set_var("PRIVAXY_BASE_PATH", &fixture.home);
+        std::env::set_var("PRIVAXY_CONTROL_SOCKET", fixture.socket());
+        std::env::remove_var("PRIVAXY_CONTROL_GID");
         privaxy::install_tls_provider();
         let mut cfg = Configuration::read_from_home().await.unwrap();
         cfg.network.bind_addr = "127.0.0.1".into();
@@ -48,6 +50,33 @@ impl Fixture {
         ca
     }
 
+    pub fn socket(&self) -> PathBuf {
+        self.home.join("run/control.sock")
+    }
+
+    pub fn command(&self) -> Command {
+        let mut command = Command::new(env!("CARGO_BIN_EXE_privaxy"));
+        command
+            .env("PRIVAXY_IP_ADDRESS", "127.0.0.1")
+            .env("PRIVAXY_BASE_PATH", &self.home)
+            .env("PRIVAXY_CONTROL_SOCKET", self.socket())
+            .env("PRIVAXY_FILTER_PATH", "filters")
+            .env("PRIVAXY_USERSCRIPT_PATH", "userscripts")
+            .env("NO_PROXY", "127.0.0.1")
+            .env("no_proxy", "127.0.0.1");
+        command
+    }
+
+    pub fn launch(&mut self, command: &mut Command) {
+        assert!(self.server.is_none());
+        self.server = Some(
+            command
+                .stderr(fs::File::create(self.home.join("server.log")).unwrap())
+                .spawn()
+                .unwrap(),
+        );
+    }
+
     pub async fn start(&mut self, cfg: &mut Configuration) -> reqwest::Client {
         assert!(self.server.is_none());
         let proxy = TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -56,17 +85,7 @@ impl Fixture {
         cfg.network.web_port = web.local_addr().unwrap().port();
         cfg.save().await.unwrap();
         drop((proxy, web));
-        self.server = Some(
-            Command::new(env!("CARGO_BIN_EXE_privaxy"))
-                .env("PRIVAXY_IP_ADDRESS", "127.0.0.1")
-                .env("PRIVAXY_FILTER_PATH", "filters")
-                .env("PRIVAXY_USERSCRIPT_PATH", "userscripts")
-                .env("NO_PROXY", "127.0.0.1")
-                .env("no_proxy", "127.0.0.1")
-                .stderr(fs::File::create(self.home.join("server.log")).unwrap())
-                .spawn()
-                .unwrap(),
-        );
+        self.launch(&mut self.command());
 
         let web = reqwest::Client::builder().no_proxy().build().unwrap();
         wait_status(
@@ -150,6 +169,10 @@ pub async fn wait_status(client: &reqwest::Client, url: &str, expected: u16) {
 
 #[allow(dead_code)]
 pub async fn reply(stream: TcpStream, rule: &str) {
+    reply_with_type(stream, "text/plain", rule).await;
+}
+
+pub async fn reply_with_type(stream: TcpStream, content_type: &str, body: &str) {
     let mut stream = BufReader::new(stream);
     let mut line = String::new();
     while line != "\r\n" {
@@ -159,7 +182,7 @@ pub async fn reply(stream: TcpStream, rule: &str) {
     stream
         .write_all(
             format!(
-                "HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nConnection: close\r\n\r\n{rule}\n"
+                "HTTP/1.1 200 OK\r\nContent-Type: {content_type}\r\nConnection: close\r\n\r\n{body}\n"
             )
             .as_bytes(),
         )

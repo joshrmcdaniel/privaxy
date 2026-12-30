@@ -1,5 +1,5 @@
 //! Check reload and shutdown through the real Unix signal handlers.
-#![cfg(unix)]
+#![cfg(all(unix, feature = "web"))]
 
 mod support;
 

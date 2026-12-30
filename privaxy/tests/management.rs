@@ -1,5 +1,5 @@
 //! Real management requests, with a slow download spanning edits and a reload.
-#![cfg(unix)]
+#![cfg(all(unix, feature = "web"))]
 mod support;
 
 use privaxy::configuration::Configuration;

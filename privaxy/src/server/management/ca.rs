@@ -1,8 +1,10 @@
 //! CA validation and replacement are deliberately separate operations.
 use super::{ManagementError, PrivaxyHandle, Result};
+#[cfg(feature = "web")]
+use crate::{cert::PreparedWeb, configuration::StagedFile};
 use crate::{
-    cert::{PreparedWeb, Signer},
-    configuration::{Ca, CaError, StagedFile},
+    cert::Signer,
+    configuration::{Ca, CaError},
 };
 use privaxy_types::settings::CaRequest;
 
@@ -65,14 +67,17 @@ impl PrivaxyHandle {
         let signer = Signer::prepare(pair.clone())
             .await
             .map_err(|_| ManagementError::Apply("Could not prepare the proxy signer".into()))?;
+        #[cfg(feature = "web")]
         let network = &edit.config.network;
         // When enabling TLS for the first time, the listener will generate
         // credentials with the new CA as it starts.
+        #[cfg(feature = "web")]
         let settings = match certificates.web_settings() {
             current if replacement.is_some() => current,
             Some(_) if network.tls => Some(network.into()),
             _ => None,
         };
+        #[cfg(feature = "web")]
         let web = if let Some(settings) = settings {
             Some(
                 PreparedWeb::prepare(settings, &pair, Some(&active))
@@ -89,23 +94,30 @@ impl PrivaxyHandle {
 
         // Finish all validation, signing and staging before replacing either
         // file. Only a managed web certificate requires a second rename.
+        #[cfg(feature = "web")]
         let mut rollback = None;
         if let Some(ca) = replacement {
+            #[cfg(feature = "web")]
             if web.as_ref().is_some_and(PreparedWeb::writes_certificate) {
                 rollback = Some(edit.config.stage().await.map_err(ManagementError::Save)?);
             }
             edit.config.ca = ca;
             edit.save().await?;
         }
+        #[cfg(feature = "web")]
         let web = match web {
             Some(web) => Some(finish_publication(web.publish().await, rollback).await?),
             None => None,
         };
+        #[cfg(feature = "web")]
         certificates.activate(signer, web);
+        #[cfg(not(feature = "web"))]
+        certificates.activate(signer);
         Ok(())
     }
 }
 
+#[cfg(feature = "web")]
 async fn finish_publication<T>(
     published: std::io::Result<T>,
     rollback: Option<StagedFile>,
@@ -127,7 +139,7 @@ async fn finish_publication<T>(
     ))
 }
 
-#[cfg(test)]
+#[cfg(all(test, feature = "web"))]
 mod tests {
     use super::*;
     use std::fs;

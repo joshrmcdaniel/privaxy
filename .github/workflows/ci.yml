@@ -330,7 +330,7 @@ jobs:
         run: docker buildx imagetools inspect "${IMAGE_NAME}:${IMAGE_TAG}"
 
   # Builds the Yew/WASM frontend once and uploads `web_frontend/dist/` as an
-  # artifact. Every downstream Rust build job downloads it and places it back
+  # artifact. Standard Rust build jobs download it and place it back
   # at `web_frontend/dist/` so the server's `include_dir!` can pick it up.
   # The frontend output is platform-agnostic
   build_frontend:
@@ -371,19 +371,6 @@ jobs:
         run: trunk build --release --locked
         working-directory: ./web_frontend
 
-      # Preprocess uBlock scriptlets into the JSON form expected by adblock-rust.
-      # This is normally done by privaxy/build.rs via Node, but the cross-rs
-      # containers used by the MIPS jobs don't have Node. Running it here lets
-      # downstream jobs skip Node entirely — build.rs picks up the file from
-      # privaxy/prebuilt/ if present.
-      - name: Preprocess uBlock scriptlets
-        working-directory: ./privaxy
-        run: |
-          mkdir -p prebuilt
-          node build-scriptlets.mjs \
-            src/resources/vendor/ublock/scriptlets.js \
-            prebuilt/scriptlets-resources.json
-
       - name: Upload web_frontend/dist
         uses: actions/upload-artifact@v4
         with:
@@ -391,6 +378,25 @@ jobs:
           path: web_frontend/dist
           if-no-files-found: error
           retention-days: 1
+
+  # Shared by standard, embedded and MIPS builds. Cross containers need
+  # neither Node nor a frontend build to consume the preprocessed resources.
+  build_scriptlets:
+    name: Preprocess uBlock scriptlets
+    needs: [rustfmt]
+    runs-on: ubuntu-22.04
+    steps:
+      - uses: actions/checkout@v6
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+      - name: Preprocess uBlock scriptlets
+        working-directory: ./privaxy
+        run: |
+          mkdir -p prebuilt
+          node build-scriptlets.mjs \
+            src/resources/vendor/ublock/scriptlets.js \
+            prebuilt/scriptlets-resources.json
 
       - name: Upload prebuilt scriptlets resource
         uses: actions/upload-artifact@v4
@@ -400,9 +406,37 @@ jobs:
           if-no-files-found: error
           retention-days: 1
 
+  embedded:
+    name: Build and test without web
+    needs: [build_scriptlets]
+    runs-on: ubuntu-22.04
+    steps:
+      - uses: actions/checkout@v6
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: embedded
+      - uses: actions/download-artifact@v4
+        with:
+          name: scriptlets-resources
+          path: privaxy/prebuilt
+      - name: Check the dependency tree and build without frontend assets
+        run: |
+          test ! -e web_frontend/dist
+          cargo tree --locked -p privaxy --no-default-features --edges normal,build --prefix none > /tmp/embedded-deps
+          if grep -E '^(warp|web_frontend|tokio-tungstenite) v' /tmp/embedded-deps; then exit 1; fi
+          cargo build --locked -p privaxy --release --no-default-features
+      - run: cargo clippy --locked -p privaxy --no-default-features --all-targets -- -D warnings
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+      - run: cargo test --locked -p privaxy --no-default-features
+
   ci:
     name: Build
-    needs: [rustfmt, build_frontend]
+    needs: [rustfmt, build_frontend, build_scriptlets]
     runs-on: ${{ matrix.arch == 'aarch64' && 'ubuntu-22.04-arm' || 'ubuntu-22.04' }}
     strategy:
       matrix:
@@ -495,7 +529,7 @@ jobs:
   ci_mips:
     name: Build (MIPS)
     if: github.event_name != 'schedule'
-    needs: [rustfmt, build_frontend]
+    needs: [rustfmt, build_frontend, build_scriptlets]
     runs-on: ${{ matrix.os }}
     strategy:
       fail-fast: false

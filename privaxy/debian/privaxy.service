@@ -7,6 +7,9 @@ ExecStart=/usr/bin/privaxy
 Restart=always
 User=privaxy
 Group=privaxy
+RuntimeDirectory=privaxy
+RuntimeDirectoryMode=0700
+Environment=PRIVAXY_CONTROL_SOCKET=/run/privaxy/control.sock
 Environment=RUST_LOG=info
 KillSignal=SIGTERM
 ExecReload=/bin/kill -HUP $MAINPID
