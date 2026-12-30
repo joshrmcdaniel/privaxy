@@ -79,11 +79,7 @@ pub(crate) struct Startup {
 pub(crate) async fn initialize(headless: bool) -> Result<Startup, String> {
     crate::install_tls_provider();
     let log_handle = logging::init(logging::LogLevel::default().to_level_filter());
-    let bind_override = std::env::var("PRIVAXY_IP_ADDRESS")
-        .ok()
-        .map(|value| value.parse::<IpAddr>())
-        .transpose()
-        .map_err(|_| "Invalid PRIVAXY_IP_ADDRESS".to_string())?;
+    let bind_override = bind_override()?;
     let control = crate::control::Control::open(headless).await?;
     let proxy_address = ProxyAddress::default();
     let client = http_client_builder(proxy_address.clone())
@@ -241,6 +237,14 @@ impl Runtime {
         userscripts::reload_userscripts(&server.user_script_store, &config, &self.client).await;
         Some(config)
     }
+}
+
+pub(crate) fn bind_override() -> Result<Option<IpAddr>, String> {
+    std::env::var("PRIVAXY_IP_ADDRESS")
+        .ok()
+        .map(|value| value.parse::<IpAddr>())
+        .transpose()
+        .map_err(|_| "Invalid PRIVAXY_IP_ADDRESS".to_string())
 }
 
 fn validate_proxy_address(network: &NetworkConfig) -> Result<(), String> {

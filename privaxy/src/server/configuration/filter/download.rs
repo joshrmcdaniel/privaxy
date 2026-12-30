@@ -46,7 +46,10 @@ struct Download<'a> {
 
 impl Download<'_> {
     fn invalid(&self, message: impl std::fmt::Display) -> ConfigurationError {
-        ConfigurationError::FilterValidationError(format!("{}: {message}", self.filter.title))
+        ConfigurationError::FilterValidationError(format!(
+            "{}: {message}",
+            self.filter.diagnostic_title()
+        ))
     }
 
     async fn load(&mut self, url: &Url) -> ConfigurationResult<String> {
@@ -73,7 +76,7 @@ impl Download<'_> {
         if !response.status().is_success() {
             return Err(ConfigurationError::FilterError(format!(
                 "Failed to fetch filter content for {}: {}",
-                self.filter.title,
+                self.filter.diagnostic_title(),
                 response.status()
             )));
         }
@@ -282,10 +285,13 @@ mod tests {
         // Old versions cached unresolved include directives as comments.
         tokio::fs::write(&path, main).await.unwrap();
         let client = test_client();
+        let failures = crate::configuration::FilterFailureStore::new();
+        failures.record(&filter, "previous download failed");
         let expanded = filter
-            .get_contents_in_directory(&client, &cache.0)
+            .get_contents_in_directory(&client, &cache.0, Some(&failures))
             .await
             .unwrap();
+        assert!(failures.entries().is_empty());
         let active = preprocess(&expanded).unwrap();
         let rules: Vec<_> = active
             .lines
@@ -306,13 +312,15 @@ mod tests {
         );
         assert_eq!(tokio::fs::read_to_string(path).await.unwrap(), expanded);
         drop(server);
+        failures.record(&filter, "offline");
         assert_eq!(
             filter
-                .get_contents_in_directory(&client, &cache.0)
+                .get_contents_in_directory(&client, &cache.0, Some(&failures))
                 .await
                 .unwrap(),
             expanded
         );
+        assert_eq!(failures.entries()[0].last_error, "offline");
     }
 
     #[tokio::test]
@@ -344,7 +352,7 @@ mod tests {
             assert_eq!(tokio::fs::read_to_string(path).await.unwrap(), previous);
             assert_eq!(
                 filter
-                    .get_contents_in_directory(&client, &cache.0)
+                    .get_contents_in_directory(&client, &cache.0, None)
                     .await
                     .unwrap(),
                 previous

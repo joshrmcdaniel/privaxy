@@ -28,6 +28,7 @@ features, dependency updates, an improved UI, and server-friendly configuration 
   - [Docker Compose](#docker-compose)
 - [Headless operation](#headless-operation)
   - [Local administration](#local-administration)
+  - [CLI reference and automation](docs/cli.md)
   - [PAC and WPAD on the proxy port](#pac-and-wpad-on-the-proxy-port)
 - [Setup](#setup)
   - [First-run web UI](#1-first-run-web-ui)
@@ -416,22 +417,29 @@ ID. Give the directory that group and mode `0710` or `0750`, and ensure the
 daemon can assign that group. The socket then uses `0660`. Keep this
 directory separate from configuration files. Never forward the socket to TCP.
 
-Management subcommands are planned. To query a running daemon now, send
-one newline-terminated JSON request per connection as an authorized user.
+Run commands in a second shell as an authorized user. For a manual instance,
+use the same `PRIVAXY_BASE_PATH` or set `PRIVAXY_CONTROL_SOCKET` explicitly.
+Both builds include the [same CLI commands](docs/cli.md). Management
+commands exit if the daemon is unavailable. Only `config check` reads the
+saved configuration offline.
 
 ```sh
-printf '%s\n' '{"version":1,"op":"status"}' | socat - UNIX-CONNECT:/run/privaxy/control.sock
+privaxy status --json
+privaxy ca export > privaxy-ca.pem
+privaxy filters refresh --timeout 120
+privaxy stats --watch --json
+privaxy logs --follow
 ```
 
-Use `ca_certificate` for the public PEM, `pac_status` for hosting details or
-`export_pac` for the script, even with hosting disabled. Successful replies
-put the result in `data`. Errors include `data.code` and `data.message`.
-Read-only catalog and update checks time out after ten seconds. Closing
-the connection cancels these lookups. A save can still finish after disconnect.
-See the [protocol types and operations](privaxy-types/src/control.rs).
+Use `privaxy --help` to list commands and `privaxy COMMAND --help` for options.
+In Docker, run `docker exec privaxy /app/privaxy status --json` inside the
+running container. For direct integrations the [local protocol](privaxy-types/src/control.rs)
+accepts one newline-terminated JSON request per connection.
 
 ### PAC and WPAD on the proxy port
 
+Use `privaxy pac status` to inspect hosting or `privaxy pac export` to
+[publish the script externally](docs/cli.md#publishing-a-pac-file).
 Hosting is off by default. Existing PAC configurations use the web listener
 and stay inactive in headless mode. To serve both files over plain HTTP on
 the proxy port, edit the existing `[network]` section and send SIGHUP.

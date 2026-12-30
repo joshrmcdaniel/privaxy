@@ -197,19 +197,27 @@ impl ConfigurationUpdater {
 impl Worker {
     async fn install(&self, job: &mut Rebuild) -> Result<(), String> {
         let config = &mut job.config;
-        self.failures.sync_with_filters(&config.filters);
+        self.failures.begin_load(&config.filters);
         let mut result = Ok(());
         let mut refreshed = BTreeMap::new();
         for download in job.downloads.drain(..) {
             let filter = &download.filter;
-            let current = config
+            let mut owners = config
                 .filters
                 .iter()
-                .find(|f| f.file_name == filter.file_name && f.url == filter.url);
+                .filter(|f| f.file_name == filter.file_name);
+            // An on-disk edit can introduce a second cache owner while the
+            // download is in flight. Never publish into an ambiguous path.
+            let current = owners
+                .next()
+                .filter(|f| f.url == filter.url && owners.next().is_none());
             // Explicit edits also cache disabled lists. During a manual
             // refresh, disabling a list supersedes that download.
             let Some(current) = current.filter(|f| f.enabled || job.refresh.is_none()) else {
-                result = Err(format!("Filter '{}' changed during refresh", filter.title));
+                result = Err(format!(
+                    "Filter '{}' changed during refresh",
+                    filter.diagnostic_title()
+                ));
                 continue;
             };
             let contents = if current.enabled {
@@ -217,7 +225,10 @@ impl Worker {
                     Ok(contents) => Some(contents),
                     Err(err) => {
                         self.failures.record(filter, &err.to_string());
-                        result = Err(format!("Unable to load '{}': {err}", current.title));
+                        result = Err(format!(
+                            "Unable to load '{}': {err}",
+                            current.diagnostic_title()
+                        ));
                         continue;
                     }
                 }

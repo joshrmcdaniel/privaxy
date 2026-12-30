@@ -1055,6 +1055,41 @@ async fn filters(h: &PrivaxyHandle, admin: &Admin, proxy: &Client) {
     installed.await.unwrap();
     assert_eq!(proxy.get(&target).send().await.unwrap().status(), 403);
 
+    // HTTP and legacy control clients identify a subscription by URL.
+    // Reject ambiguous requests without removing either subscription.
+    let mut saved = Configuration::read_from_home().await.unwrap();
+    saved.filters.push(Filter {
+        enabled: false,
+        title: "Second".into(),
+        group: FilterGroup::Ads,
+        file_name: "second.txt".into(),
+        url: url.clone(),
+    });
+    saved.save().await.unwrap();
+    admin
+        .send(Method::DELETE, "filters", json!(primary), 409)
+        .await;
+    assert_eq!(
+        Configuration::read_from_home().await.unwrap().filters,
+        saved.filters
+    );
+    // A unique URL still cannot relinquish its cache to a different source.
+    let mut other = saved.filters.pop().unwrap();
+    other.file_name = saved.filters[0].file_name.clone();
+    other.url = url.join("/other").unwrap();
+    other.enabled = true;
+    saved.filters.push(other);
+    saved.save().await.unwrap();
+    admin
+        .send(Method::DELETE, "filters", json!(primary), 409)
+        .await;
+    assert_eq!(
+        Configuration::read_from_home().await.unwrap().filters,
+        saved.filters
+    );
+    saved.filters.pop();
+    saved.save().await.unwrap();
+
     h.delete_filter(primary)
         .await
         .unwrap()

@@ -79,7 +79,7 @@ pub struct DeleteUserScriptRequest {
 /// On-demand refresh via `POST /api/userscripts/update`.
 #[derive(Deserialize, Serialize)]
 pub struct RefreshUserScriptRequest {
-    /// One script, or every URL-installed script when absent.
+    /// One URL-installed script (even if disabled), or all enabled URL-installed scripts when absent.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub file_name: Option<String>,
 }

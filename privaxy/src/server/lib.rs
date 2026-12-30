@@ -21,6 +21,7 @@ mod tls;
 #[cfg(feature = "web")]
 mod web_gui;
 
+pub use control::{encode_request as encode_control_request, socket_path as control_socket_path};
 pub use events::RequestEvent;
 pub use management::{
     FilterRefresh, ManagementError, PendingRebuild, PrivaxyHandle, SettingsChange,

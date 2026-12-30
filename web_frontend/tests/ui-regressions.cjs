@@ -202,15 +202,65 @@ test('filter labels toggle their checkbox and failed saves stay dirty', async f 
     assert(await saveButton(f.page).isEnabled());
 });
 
-test('adding a filter refreshes the list and preserves pending selections', async f => {
-    await f.go('/settings/filters');
-    await f.page.locator('input[type=checkbox]').first().uncheck();
-    await f.page.getByRole('button', { name: 'Add filter', exact: true }).click();
-    const dialog = f.page.locator('.fixed.inset-0');
+async function addFixtureFilter(page) {
+    await page.getByRole('button', { name: 'Add filter', exact: true }).click();
+    const dialog = page.locator('.fixed.inset-0');
     await dialog.locator('input').nth(0).fill('New fixture list');
     await dialog.locator('input').nth(1).fill('https://example.test/new.txt');
     await dialog.getByRole('button', { name: 'Save', exact: true }).click();
-    await f.page.getByText('New fixture list', { exact: true }).waitFor();
+    await page.getByText('New fixture list', { exact: true }).waitFor();
+}
+
+test('a stale filter page sends the selected URL and keeps both rows on conflict', async f => {
+    // The failure poll can learn of a conflict before the page reloads its list.
+    const failures = ['First', 'Second'].map(title => ({
+        ...sampleFilter(title), file_name: 'shared.txt', last_error: 'Duplicate filter filename in configuration',
+        last_seen: '12:00:00', count: 1,
+    }));
+    let requested;
+    f.handlers.set('GET /api/filters/failures', async () => failures);
+    f.handlers.set('DELETE /api/filters', async request => {
+        requested = request.postDataJSON().url;
+        return { status: 409, json: { error: 'Multiple filters share this cache' } };
+    });
+    await f.go('/settings/filters');
+    const rows = f.page.getByRole('row');
+    await rows.filter({ hasText: 'Second' }).getByRole('button', { name: 'Remove', exact: true }).click();
+    await f.page.getByText('Multiple filters share this cache').waitFor();
+    assert.equal(requested, failures[1].url);
+    assert.equal(await rows.filter({ hasText: 'Duplicate filter filename' }).count(), 2);
+
+    // An unrelated addition reloads the parent configuration. Existing rows
+    // must lose their unsafe actions immediately, before another failure poll.
+    f.state.filters.push(...failures);
+    await addFixtureFilter(f.page);
+    assert.equal(await rows.filter({ hasText: 'Correct the shared filename' }).count(), 2);
+    assert.equal(await rows.filter({ hasText: 'Second' }).getByRole('button').count(), 0);
+});
+
+test('shared filter caches are read-only and unrelated selections still save', async f => {
+    const shared = ['First', 'Second'].map((title, index) => ({
+        ...sampleFilter(title, index === 0), file_name: 'shared.txt',
+    }));
+    f.state.filters.push(...shared);
+    f.handlers.set('GET /api/filters/failures', async () => [{
+        ...shared[0], last_error: 'Duplicate filter filename in configuration', last_seen: '12:00:00', count: 1,
+    }]);
+    await f.go('/settings/filters');
+    await f.page.getByText('Correct the shared filename', { exact: false }).waitFor();
+    assert.equal(await f.page.locator('input[name="shared.txt"]:disabled').count(), 2);
+    assert.equal(await f.page.getByRole('row').filter({ hasText: 'First' }).getByRole('button').count(), 0);
+    await f.page.getByText('Existing list', { exact: true }).click();
+    await saveButton(f.page).click();
+    await eventually(() => f.calls.some(call => call.key === 'PUT /api/filters'), 'missing save');
+    const saved = JSON.parse(f.calls.find(call => call.key === 'PUT /api/filters').body);
+    assert.deepEqual(saved, [{ file_name: 'Existing list.txt', enabled: false }]);
+});
+
+test('adding a filter refreshes the list and preserves pending selections', async f => {
+    await f.go('/settings/filters');
+    await f.page.locator('input[type=checkbox]').first().uncheck();
+    await addFixtureFilter(f.page);
     assert.equal(await f.page.locator('input[type=checkbox]').first().isChecked(), false);
     assert(await saveButton(f.page).isEnabled());
 });

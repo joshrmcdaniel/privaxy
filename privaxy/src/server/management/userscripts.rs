@@ -20,6 +20,9 @@ fn script_error(err: ConfigurationError) -> ManagementError {
         ConfigurationError::UserScript(err) => ManagementError::Invalid(err.to_string()),
         ConfigurationError::UserScriptFetchError(message) => ManagementError::Invalid(message),
         ConfigurationError::UserScriptNotFound(_) => missing_script(),
+        ConfigurationError::DuplicateUserscriptFileName => {
+            ManagementError::Conflict(err.to_string())
+        }
         ConfigurationError::UnableToRetrieveDefaultFilters(err) => ManagementError::Upstream(
             format!("Could not download userscript: {}", err.without_url()),
         ),
@@ -105,10 +108,8 @@ impl PrivaxyHandle {
 
     pub async fn userscript_body(&self, file_name: &str) -> Result<String> {
         let config = self.read().await?;
-        let script = config
-            .userscripts
-            .find(file_name)
-            .ok_or_else(missing_script)?;
+        let index = config.userscripts.index(file_name).map_err(script_error)?;
+        let script = &config.userscripts.scripts[index];
         script.read_body().await.map_err(ManagementError::Read)
     }
 
@@ -155,14 +156,9 @@ impl PrivaxyHandle {
             let mut edit = self.edit().await?;
             // Validate the whole batch before saving any of it.
             for change in changes {
-                let script = edit
-                    .config
-                    .userscripts
-                    .scripts
-                    .iter_mut()
-                    .find(|s| s.file_name == change.file_name)
-                    .ok_or_else(missing_script)?;
-                script.enabled = change.enabled;
+                let scripts = &mut edit.config.userscripts;
+                let index = scripts.index(&change.file_name).map_err(script_error)?;
+                scripts.scripts[index].enabled = change.enabled;
             }
             edit.save().await?;
             edit.config
@@ -252,7 +248,8 @@ impl PrivaxyHandle {
         let original = self.read().await?.userscripts;
         let only = request.file_name.as_deref();
         if let Some(file) = only {
-            let script = original.find(file).ok_or_else(missing_script)?;
+            let index = original.index(file).map_err(script_error)?;
+            let script = &original.scripts[index];
             if script.url.is_none() {
                 return Err(ManagementError::Invalid(
                     "This userscript was pasted rather than installed from a URL, so there is nothing to refresh.".into(),

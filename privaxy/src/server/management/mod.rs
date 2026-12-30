@@ -75,7 +75,7 @@ impl PrivaxyHandle {
             headless: self.0.headless,
             proxy_ready: proxy_address.is_some(),
             proxy_address,
-            failed_lists: self.0.server.filter_failure_store.entries().len(),
+            failed_lists: self.0.server.filter_failure_store.failed_lists(),
             blocking_enabled: self.blocking_enabled(),
         }
     }

@@ -54,7 +54,10 @@ pub enum Operation {
     SetFilterStatus(Vec<UpdateFilterStatusRequest>),
     AddFilter(FilterRequest),
     UpdateFilter(UpdateFilterRequest),
+    /// Legacy URL-based operation retained for v1 clients.
     DeleteFilter(FilterRequest),
+    /// Resolve the exact entry under the daemon's configuration lock.
+    DeleteFilterByName(String),
     RefreshFilters,
     CustomFilters,
     SetCustomFilters(String),
