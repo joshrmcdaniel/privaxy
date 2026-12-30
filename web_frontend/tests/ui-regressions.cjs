@@ -281,6 +281,153 @@ test('PAC save locks fields until the submitted values are acknowledged', async 
     assert(await saveButton(f.page).isDisabled());
 });
 
+test('PAC edits preserve the configured proxy listener and client policy', async f => {
+    const domains = ['bare.test', '*.wildcard.test', '.suffix.test'];
+    f.handlers.set('GET /api/settings/pac', () => ({
+        pac_enabled: true, pac_serve_mode: 'proxy', pac_allowed_clients: ['192.0.2.0/24'],
+        pac_host_aliases: ['router.test'], pac_proxy_host: 'router.test:8100',
+        pac_direct_fqdns: domains,
+    }));
+    f.handlers.set('PUT /api/settings/pac', () => ({ status: 204, body: '' }));
+    await f.go('/settings/pac');
+    const notice = f.page.getByText(/on the proxy port for allowed clients/);
+    await notice.waitFor();
+    assert.equal(await f.page.getByLabel('Bypass domains').inputValue(), domains.join('\n'));
+    await f.page.getByPlaceholder('e.g. 192.168.1.10:8100').fill('other.test:8100');
+    await saveButton(f.page).click();
+    await f.page.getByText('Changes saved', { exact: true }).waitFor();
+    assert(await notice.isVisible());
+    const body = JSON.parse(f.calls.find(call => call.key === 'PUT /api/settings/pac').body);
+    assert.deepEqual(body.pac_direct_fqdns, domains);
+    for (const field of ['pac_serve_mode', 'pac_allowed_clients', 'pac_host_aliases']) {
+        assert(!Object.hasOwn(body, field));
+    }
+});
+
+test('a stale PAC tab retains the draft until the operator reloads the current policy', async f => {
+    const original = {
+        pac_enabled: true, pac_proxy_host: null, pac_direct_ips: [], pac_direct_cidrs: {}, pac_direct_fqdns: [],
+    };
+    const current = {
+        ...original, pac_enabled: false, pac_proxy_host: 'relay.test:3128',
+        pac_serve_mode: 'proxy', pac_allowed_clients: ['127.0.0.1'], pac_host_aliases: ['relay.test'],
+    };
+    const get = 'GET /api/settings/pac';
+    const put = 'PUT /api/settings/pac';
+    f.handlers.set(get, () => original);
+    await f.go('/settings/pac');
+    const domains = f.page.getByLabel('Bypass domains');
+    await domains.fill('draft.test');
+    f.handlers.set(get, () => current);
+    f.handlers.set(put, () => ({ status: 409, json: { error: 'Conflict' } }));
+    await saveButton(f.page).click();
+    await f.page.getByRole('alert').filter({ hasText: 'PAC settings changed elsewhere' }).waitFor();
+    assert.equal(await domains.inputValue(), 'draft.test');
+    assert(await saveButton(f.page).isDisabled());
+    assert.deepEqual(JSON.parse(f.calls.find(c => c.key === put).body).expected, original);
+    const reload = f.page.getByRole('button', { name: 'Discard draft and reload PAC settings' });
+    f.handlers.set(get, () => failure);
+    await reload.click();
+    await f.page.getByText(/Could not reload PAC settings/).waitFor();
+    assert.equal(await domains.inputValue(), 'draft.test');
+    f.handlers.set(get, () => current);
+    await reload.click();
+    await f.page.getByText(/on the proxy port for allowed clients/).waitFor();
+    assert.equal(await domains.inputValue(), '');
+    assert.equal(await f.page.getByLabel('Advertised proxy host').inputValue(), current.pac_proxy_host);
+    assert.equal(await f.page.getByLabel('Serve proxy.pac').isChecked(), false);
+    f.handlers.set(put, () => ({ status: 204, body: '' }));
+    await domains.fill('retry.test');
+    await saveButton(f.page).click();
+    await f.page.getByText('Changes saved', { exact: true }).waitFor();
+    await domains.fill('again.test');
+    await saveButton(f.page).click();
+    await eventually(() => f.calls.filter(c => c.key === put).length === 3, 'Missing follow-up save');
+    const updates = f.calls.filter(c => c.key === put).map(c => JSON.parse(c.body));
+    assert.deepEqual(updates[1].expected, current);
+    assert.equal(updates[1].pac_enabled, false);
+    assert.deepEqual(updates[2].expected, { ...current, pac_direct_fqdns: ['retry.test'] });
+});
+
+test('PAC fields can clear an empty stored entry without typing a space', async f => {
+    const saved = {
+        pac_enabled: false, pac_proxy_host: '', pac_direct_ips: [''], pac_direct_cidrs: {}, pac_direct_fqdns: [''],
+    };
+    const put = 'PUT /api/settings/pac';
+    f.handlers.set('GET /api/settings/pac', () => saved);
+    f.handlers.set(put, () => ({ status: 204, body: '' }));
+    await f.go('/settings/pac');
+    await f.page.getByRole('button', { name: 'Remove empty proxy host' }).click();
+    assert(await saveButton(f.page).isEnabled());
+    await f.page.getByRole('button', { name: 'Remove empty IP entry' }).click();
+    const domains = f.page.getByLabel('Bypass domains');
+    await domains.fill('temporary.test');
+    await domains.clear();
+    assert.equal(await f.page.getByRole('button', { name: 'Remove empty domain entry' }).count(), 0);
+    await f.page.getByLabel('Serve proxy.pac').check();
+    await saveButton(f.page).click();
+    await f.page.getByText('Changes saved', { exact: true }).waitFor();
+    const body = JSON.parse(f.calls.find(c => c.key === put).body);
+    assert.deepEqual(body, {
+        pac_enabled: true, pac_proxy_host: null, pac_direct_ips: [], pac_direct_cidrs: {}, pac_direct_fqdns: [],
+        expected: saved,
+    });
+});
+
+test('PAC disable preserves unedited rules and a rejected draft can be corrected', async f => {
+    const saved = {
+        pac_enabled: true, pac_proxy_host: ' server.test:3128 ',
+        pac_direct_ips: [' 192.0.2.3 ', ''], pac_direct_fqdns: [' invalid..test '],
+        pac_direct_cidrs: {},
+    };
+    const put = 'PUT /api/settings/pac';
+    f.handlers.set('GET /api/settings/pac', () => saved);
+    f.handlers.set(put, () => ({ status: 422, json: { error: 'Invalid PAC bypass domain' } }));
+    await f.go('/settings/pac');
+    await f.page.getByLabel('Serve proxy.pac').uncheck();
+    const domains = f.page.getByLabel('Bypass domains');
+    await domains.fill('new..test');
+    await saveButton(f.page).click();
+    await f.page.getByRole('alert').filter({ hasText: 'Invalid PAC bypass domain' }).waitFor();
+    assert.equal(await domains.inputValue(), 'new..test');
+    assert(await saveButton(f.page).isEnabled());
+    await domains.fill(saved.pac_direct_fqdns[0]);
+    f.handlers.set(put, () => ({ status: 204, body: '' }));
+    await saveButton(f.page).click();
+    await f.page.getByText('Changes saved', { exact: true }).waitFor();
+    const requests = f.calls.filter(call => call.key === put).map(call => JSON.parse(call.body));
+    assert.deepEqual(requests, [
+        { ...saved, pac_enabled: false, pac_direct_fqdns: ['new..test'], expected: saved },
+        { ...saved, pac_enabled: false, expected: saved },
+    ]);
+});
+
+test('PAC can be disabled without losing a stored subnet with a missing mask', async f => {
+    const cidrs = { '192.0.2.0': '', '198.51.100.0': '24' };
+    const put = 'PUT /api/settings/pac';
+    f.handlers.set('GET /api/settings/pac', () => ({ pac_enabled: true, pac_direct_cidrs: cidrs }));
+    f.handlers.set(put, () => ({ status: 204, body: '' }));
+    await f.go('/settings/pac');
+    await f.page.getByLabel('Serve proxy.pac').uncheck();
+    const input = f.page.getByPlaceholder('10.0.0.0 255.0.0.0');
+    const saved = await input.inputValue();
+    await input.fill('198.51.100.0');
+    await f.page.getByText(/Line 1: expected/).waitFor();
+    assert(await saveButton(f.page).isDisabled());
+    await input.fill(saved);
+    await saveButton(f.page).click();
+    await f.page.getByText('Changes saved', { exact: true }).waitFor();
+    const body = JSON.parse(f.calls.find(call => call.key === put).body);
+    assert.equal(body.pac_enabled, false);
+    assert.deepEqual(body.pac_direct_cidrs, cidrs);
+    assert.equal(await input.inputValue(), saved);
+    await input.fill('192.0.2.0/24');
+    await saveButton(f.page).click();
+    await eventually(() => f.calls.filter(call => call.key === put).length === 2, 'Missing subnet edit');
+    const edited = JSON.parse(f.calls.filter(call => call.key === put)[1].body);
+    assert.deepEqual(edited.pac_direct_cidrs, { '192.0.2.0': '24' });
+});
+
 test('general settings recover from non-JSON save errors', async f => {
     f.handlers.set('PUT /api/settings/network', async () => ({ status: 502, body: '<h1>Bad Gateway</h1>', contentType: 'text/html' }));
     await f.go('/settings/general');

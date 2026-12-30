@@ -1,5 +1,5 @@
 //! Run the server and its real updater in isolation, including a Unix reload.
-#![cfg(unix)]
+#![cfg(all(unix, feature = "web"))]
 
 mod support;
 

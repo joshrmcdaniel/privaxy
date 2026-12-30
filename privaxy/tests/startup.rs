@@ -1,5 +1,5 @@
 //! Exercise cold and cached starts without reaching a public subscription.
-#![cfg(unix)]
+#![cfg(all(unix, feature = "web"))]
 
 mod support;
 
@@ -117,13 +117,17 @@ async fn web_precedes_filters_and_offline_boot_recovers() {
         .parse()
         .unwrap();
     cfg.filters[0].file_name = "cold.txt".into();
+    cfg.network.pac_enabled = true;
     let proxy = fixture.start(&mut cfg).await;
     let (download, _) = timeout(Duration::from_secs(5), cold.accept())
         .await
         .unwrap()
         .unwrap();
     let web = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let pac = |port| format!("http://127.0.0.1:{port}/proxy.pac");
+    wait_status(&admin, &pac(cfg.network.web_port), 200).await;
     cfg.network.web_port = web.local_addr().unwrap().port();
+    cfg.network.pac_enabled = false;
     cfg.exclusions.insert("127.0.0.1".into());
     cfg.save().await.unwrap();
     drop(web);
@@ -134,8 +138,46 @@ async fn web_precedes_filters_and_offline_boot_recovers() {
         200,
     )
     .await;
+    // The web rebind must not wait for the initial filter download to
+    // withdraw a public PAC script.
+    assert_eq!(
+        admin
+            .get(pac(cfg.network.web_port))
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        404
+    );
     support::reply(download, "/cold.js").await;
     wait_status(&proxy, &custom, 200).await;
+
+    // Even at the same address and port, an HTTPS snapshot must never
+    // follow a rejected PAC edit onto a plaintext listener.
+    cfg.network.tls = true;
+    cfg.network.tls_cert_path = Some(fixture.home.join("web.crt").to_str().unwrap().into());
+    cfg.network.tls_key_path = Some(fixture.home.join("web.key").to_str().unwrap().into());
+    cfg.network.pac_enabled = true;
+    cfg.save().await.unwrap();
+    fixture.signal("-HUP");
+    let ca = cfg.ca.get_ca_certificate().await.unwrap().to_pem().unwrap();
+    let tls = reqwest::Client::builder()
+        .no_proxy()
+        .tls_certs_only([reqwest::Certificate::from_pem(&ca).unwrap()])
+        .timeout(Duration::from_secs(3))
+        .build()
+        .unwrap();
+    wait_status(
+        &tls,
+        &format!("https://127.0.0.1:{}/proxy.pac", cfg.network.web_port),
+        200,
+    )
+    .await;
+    cfg.network.tls = false;
+    cfg.network.pac_proxy_host = Some("0.0.0.0:8100".into());
+    cfg.save().await.unwrap();
+    fixture.signal("-HUP");
+    wait_status(&admin, &pac(cfg.network.web_port), 404).await;
     fixture.stop().await;
     online.abort();
 }

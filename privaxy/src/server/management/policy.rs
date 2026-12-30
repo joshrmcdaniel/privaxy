@@ -84,6 +84,7 @@ impl PrivaxyHandle {
 
     async fn apply_policy(&self, edit: &super::Edit<'_>) -> Result<()> {
         edit.save().await?;
+        self.0.pac.refresh(&edit.config);
         // New requests consult the shared policy directly. The filter engine
         // and listeners do not need to be replaced.
         self.0

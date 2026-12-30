@@ -11,7 +11,7 @@ mod account;
 mod ca;
 mod catalog;
 mod filters;
-mod pac;
+pub(crate) mod pac;
 mod policy;
 mod settings;
 mod statistics;
@@ -19,6 +19,7 @@ mod streams;
 mod userscripts;
 mod version;
 
+#[cfg(feature = "web")]
 pub(crate) use account::Account;
 pub use filters::{FilterRefresh, PendingRebuild};
 pub use settings::SettingsChange;
@@ -66,6 +67,17 @@ impl Edit<'_> {
 impl PrivaxyHandle {
     pub(crate) fn new(runtime: Arc<Runtime>) -> Self {
         Self(runtime)
+    }
+
+    pub fn status(&self) -> privaxy_types::control::Status {
+        let proxy_address = self.0.proxy_address.get();
+        privaxy_types::control::Status {
+            headless: self.0.headless,
+            proxy_ready: proxy_address.is_some(),
+            proxy_address,
+            failed_lists: self.0.server.filter_failure_store.entries().len(),
+            blocking_enabled: self.blocking_enabled(),
+        }
     }
 
     async fn edit(&self) -> Result<Edit<'_>> {

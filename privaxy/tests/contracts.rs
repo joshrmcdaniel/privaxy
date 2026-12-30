@@ -1,6 +1,6 @@
 //! Wire compatibility with existing clients. Exercise real routes, including
 //! authentication and WebSocket upgrades, with a temporary configuration.
-#![cfg(unix)]
+#![cfg(all(unix, feature = "web"))]
 
 mod support;
 

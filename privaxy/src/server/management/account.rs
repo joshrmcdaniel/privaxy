@@ -1,13 +1,18 @@
 use super::{ManagementError, PrivaxyHandle, Result};
 use crate::configuration::{generate_random_hex, hash_password, Configuration};
-use privaxy_types::auth::{ApiKeyResponse, ChangePasswordRequest, LoginRequest, SetupRequest};
+#[cfg(feature = "web")]
+use privaxy_types::auth::LoginRequest;
+use privaxy_types::auth::{ApiKeyResponse, ChangePasswordRequest, SetupRequest};
 
 /// Internal view for transport authentication. Never serialize or log it.
 /// No password hash or CA data is needed to verify or issue a session.
 pub(crate) struct Account {
     pub username: Option<String>,
+    #[cfg(feature = "web")]
     pub secure: bool,
+    #[cfg(feature = "web")]
     pub signing_key: String,
+    #[cfg(feature = "web")]
     api_key: String,
 }
 
@@ -19,12 +24,16 @@ impl Account {
                 .username
                 .clone()
                 .filter(|_| config.auth.is_set_up()),
+            #[cfg(feature = "web")]
             secure: config.network.tls,
+            #[cfg(feature = "web")]
             signing_key: config.auth.session_signing_key.clone(),
+            #[cfg(feature = "web")]
             api_key: config.auth.api_key.clone(),
         }
     }
 
+    #[cfg(feature = "web")]
     pub fn matches_key(&self, provided: &str) -> bool {
         if provided.is_empty() || provided.len() != self.api_key.len() {
             return false;
@@ -77,6 +86,7 @@ impl PrivaxyHandle {
         Ok(Account::from_config(&edit.config))
     }
 
+    #[cfg(feature = "web")]
     pub(crate) async fn login(&self, request: LoginRequest) -> Result<Account> {
         let config = self.read().await?;
         if !config.auth.is_set_up() {

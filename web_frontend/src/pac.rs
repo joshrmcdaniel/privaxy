@@ -1,7 +1,7 @@
 use crate::save_button;
 use crate::{api, failure_banner, success_banner, ApiError};
 use gloo_net::http::Request;
-use privaxy_types::settings::PacSettings;
+use privaxy_types::settings::{PacServeMode, PacSettings, UpdatePacRequest};
 use std::collections::BTreeMap;
 use wasm_bindgen_futures::spawn_local;
 use web_sys::{HtmlInputElement, HtmlTextAreaElement};
@@ -9,20 +9,50 @@ use yew::{html, Component, Context, Html, InputEvent, TargetCast};
 
 const PAC_RESOURCE_URL: &str = "/api/settings/pac";
 
+/// A saved empty string looks like an absent value. Keep the distinction
+/// until the operator edits the field or explicitly removes the entry.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum PacText {
+    EmptyEntry,
+    Text(String),
+}
+
+impl PacText {
+    fn lines(values: &[String]) -> Self {
+        match values {
+            [value] if value.is_empty() => Self::EmptyEntry,
+            _ => Self::Text(values.join("\n")),
+        }
+    }
+
+    fn value(&self) -> &str {
+        match self {
+            Self::EmptyEntry => "",
+            Self::Text(value) => value,
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct PacFormState {
     enabled: bool,
-    proxy_host: String,
-    direct_ips: String,
+    serve_mode: PacServeMode,
+    proxy_host: PacText,
+    direct_ips: PacText,
     direct_cidrs: String,
-    direct_fqdns: String,
+    direct_fqdns: PacText,
     cidrs_error: Option<String>,
+}
+
+// Keep the original values alongside their display text. A toggle must not
+// trim, split or discard a malformed rule that the operator has not edited.
+struct SavedPac {
+    settings: PacSettings,
+    form: PacFormState,
 }
 
 impl PacFormState {
     fn from_settings(settings: &PacSettings) -> Self {
-        let direct_ips = settings.pac_direct_ips.join("\n");
-        let direct_fqdns = settings.pac_direct_fqdns.join("\n");
         let direct_cidrs = settings
             .pac_direct_cidrs
             .iter()
@@ -31,10 +61,11 @@ impl PacFormState {
             .join("\n");
         Self {
             enabled: settings.pac_enabled,
-            proxy_host: settings.pac_proxy_host.clone().unwrap_or_default(),
-            direct_ips,
+            serve_mode: settings.pac_serve_mode.unwrap_or_default(),
+            proxy_host: PacText::lines(settings.pac_proxy_host.as_slice()),
+            direct_ips: PacText::lines(&settings.pac_direct_ips),
             direct_cidrs,
-            direct_fqdns,
+            direct_fqdns: PacText::lines(&settings.pac_direct_fqdns),
             cidrs_error: None,
         }
     }
@@ -79,23 +110,29 @@ impl PacFormState {
         Ok(map)
     }
 
-    fn to_settings(&self) -> Result<PacSettings, String> {
-        let cidrs = Self::parse_cidrs(&self.direct_cidrs)?;
-        let proxy_host = {
-            let trimmed = self.proxy_host.trim();
-            if trimmed.is_empty() {
-                None
-            } else {
-                Some(trimmed.to_string())
-            }
-        };
-        Ok(PacSettings {
+    fn to_settings(&self, saved: &SavedPac) -> Result<PacSettings, String> {
+        let mut settings = PacSettings {
             pac_enabled: self.enabled,
-            pac_proxy_host: proxy_host,
-            pac_direct_ips: Self::parse_lines(&self.direct_ips),
-            pac_direct_cidrs: cidrs,
-            pac_direct_fqdns: Self::parse_lines(&self.direct_fqdns),
-        })
+            // Preserve listener selection and access rules configured outside the browser.
+            pac_serve_mode: None,
+            pac_host_aliases: None,
+            pac_allowed_clients: None,
+            ..saved.settings.clone()
+        };
+        if self.proxy_host != saved.form.proxy_host {
+            let host = self.proxy_host.value().trim();
+            settings.pac_proxy_host = (!host.is_empty()).then(|| host.to_owned());
+        }
+        if self.direct_ips != saved.form.direct_ips {
+            settings.pac_direct_ips = Self::parse_lines(self.direct_ips.value());
+        }
+        if self.direct_cidrs != saved.form.direct_cidrs {
+            settings.pac_direct_cidrs = Self::parse_cidrs(&self.direct_cidrs)?;
+        }
+        if self.direct_fqdns != saved.form.direct_fqdns {
+            settings.pac_direct_fqdns = Self::parse_lines(self.direct_fqdns.value());
+        }
+        Ok(settings)
     }
 }
 
@@ -110,6 +147,7 @@ pub enum Message {
     UpdateDirectFqdns(String),
     Save,
     SaveSuccess,
+    SaveConflict,
     SaveFailed(ApiError),
     AcknowledgeSuccess,
     AcknowledgeError,
@@ -117,9 +155,10 @@ pub enum Message {
 
 pub struct PacSettingsPage {
     form: Option<PacFormState>,
-    remote: Option<PacFormState>,
+    remote: Option<SavedPac>,
     loading: bool,
     saving: bool,
+    conflict: bool,
     load_error: Option<String>,
     show_success: bool,
     show_error: bool,
@@ -129,7 +168,7 @@ pub struct PacSettingsPage {
 impl PacSettingsPage {
     fn config_has_changed(&self) -> bool {
         match (&self.form, &self.remote) {
-            (Some(form), Some(remote)) => form != remote,
+            (Some(form), Some(remote)) => *form != remote.form,
             _ => false,
         }
     }
@@ -153,6 +192,7 @@ impl Component for PacSettingsPage {
             remote: None,
             loading: true,
             saving: false,
+            conflict: false,
             load_error: None,
             show_success: false,
             show_error: false,
@@ -180,8 +220,11 @@ impl Component for PacSettingsPage {
             Message::LoadSuccess(settings) => {
                 let form = PacFormState::from_settings(&settings);
                 self.form = Some(form.clone());
-                self.remote = Some(form);
+                self.remote = Some(SavedPac { settings, form });
                 self.loading = false;
+                self.conflict = false;
+                self.show_error = false;
+                self.load_error = None;
             }
             Message::UpdateEnabled(value) => {
                 if let Some(form) = self.form.as_mut() {
@@ -190,34 +233,36 @@ impl Component for PacSettingsPage {
             }
             Message::UpdateProxyHost(value) => {
                 if let Some(form) = self.form.as_mut() {
-                    form.proxy_host = value;
+                    form.proxy_host = PacText::Text(value);
                 }
             }
             Message::UpdateDirectIps(value) => {
                 if let Some(form) = self.form.as_mut() {
-                    form.direct_ips = value;
+                    form.direct_ips = PacText::Text(value);
                 }
             }
             Message::UpdateDirectCidrs(value) => {
                 if let Some(form) = self.form.as_mut() {
+                    form.cidrs_error = match &self.remote {
+                        Some(saved) if saved.form.direct_cidrs == value => None,
+                        _ => PacFormState::parse_cidrs(&value).err(),
+                    };
                     form.direct_cidrs = value;
-                    form.cidrs_error = PacFormState::parse_cidrs(&form.direct_cidrs).err();
                 }
             }
             Message::UpdateDirectFqdns(value) => {
                 if let Some(form) = self.form.as_mut() {
-                    form.direct_fqdns = value;
+                    form.direct_fqdns = PacText::Text(value);
                 }
             }
             Message::Save => {
-                if self.saving || !self.config_has_changed() || !self.validate() {
+                if self.saving || self.conflict || !self.config_has_changed() || !self.validate() {
                     return false;
                 }
-                let form = match self.form.clone() {
-                    Some(form) => form,
-                    None => return false,
+                let (Some(form), Some(saved)) = (&self.form, &self.remote) else {
+                    return false;
                 };
-                let settings = match form.to_settings() {
+                let settings = match form.to_settings(saved) {
                     Ok(settings) => settings,
                     Err(err) => {
                         ctx.link()
@@ -225,12 +270,16 @@ impl Component for PacSettingsPage {
                         return true;
                     }
                 };
+                let update = UpdatePacRequest {
+                    settings,
+                    expected: Some(Box::new(saved.settings.clone())),
+                };
                 self.saving = true;
                 self.show_success = false;
                 self.show_error = false;
                 let link = ctx.link().clone();
                 spawn_local(async move {
-                    let body = match serde_json::to_string(&settings) {
+                    let body = match serde_json::to_string(&update) {
                         Ok(body) => body,
                         Err(err) => {
                             link.send_message(Message::SaveFailed(ApiError {
@@ -245,8 +294,19 @@ impl Component for PacSettingsPage {
                         .unwrap();
                     match request.send().await {
                         Ok(response) if response.ok() => {
-                            link.send_message(Message::LoadSuccess(settings));
+                            // The server compared the entire snapshot before
+                            // saving and kept the three omitted policy fields.
+                            let saved = update.expected.unwrap();
+                            link.send_message(Message::LoadSuccess(PacSettings {
+                                pac_serve_mode: saved.pac_serve_mode,
+                                pac_allowed_clients: saved.pac_allowed_clients,
+                                pac_host_aliases: saved.pac_host_aliases,
+                                ..update.settings
+                            }));
                             link.send_message(Message::SaveSuccess);
+                        }
+                        Ok(response) if response.status() == 409 => {
+                            link.send_message(Message::SaveConflict);
                         }
                         Ok(response) => {
                             let err = response.json::<ApiError>().await.unwrap_or(ApiError {
@@ -267,6 +327,10 @@ impl Component for PacSettingsPage {
                 self.show_success = true;
                 self.show_error = false;
                 self.err_msg = String::new();
+            }
+            Message::SaveConflict => {
+                self.saving = false;
+                self.conflict = true;
             }
             Message::SaveFailed(err) => {
                 self.saving = false;
@@ -357,7 +421,7 @@ impl Component for PacSettingsPage {
 
         let save_state = if self.saving {
             save_button::SaveButtonState::Loading
-        } else if self.config_has_changed() && self.validate() {
+        } else if !self.conflict && self.config_has_changed() && self.validate() {
             save_button::SaveButtonState::Enabled
         } else {
             save_button::SaveButtonState::Disabled
@@ -370,6 +434,18 @@ impl Component for PacSettingsPage {
                 { description }
                 { success_banner }
                 { failure_banner }
+                if self.conflict {
+                    <div role="alert" class="my-4 text-sm text-amber-900">
+                        <p>{"PAC settings changed elsewhere. Your draft was not saved."}</p>
+                        if let Some(error) = &self.load_error {
+                            <p>{format!("Could not reload PAC settings: {error}")}</p>
+                        }
+                        <button type="button" class="mt-2 text-blue-600 underline"
+                            onclick={ctx.link().callback(|_| Message::Load)}>
+                            {"Discard draft and reload PAC settings"}
+                        </button>
+                    </div>
+                }
 
                 <fieldset disabled={self.saving} class="mt-6">
                     <div class="border-t border-b border-gray-200 divide-y divide-gray-200">
@@ -379,18 +455,27 @@ impl Component for PacSettingsPage {
                                 <input aria-label="Serve proxy.pac" type="checkbox" checked={form.enabled} onclick={on_enabled}
                                     class="focus:ring-blue-500 h-4 w-4 text-blue-600 border-gray-300 rounded-sm" />
                                 <p class="text-gray-400 text-sm mt-1">
-                                    {"Expose the auto-config file at /proxy.pac (no auth)."}
+                                    {match form.serve_mode {
+                                        PacServeMode::Web => "Serve /proxy.pac and /wpad.dat on the web port without authentication.",
+                                        PacServeMode::Proxy => "Serve /proxy.pac and /wpad.dat over HTTP on the proxy port for allowed clients.",
+                                    }}
                                 </p>
                             </div>
                         </div>
                         <div class="py-4 settings-field-row">
                             <div class="settings-field-label">{"Advertised proxy host"}</div>
                             <div class="settings-field-control">
-                                <input aria-label="Advertised proxy host" type="text" value={form.proxy_host.clone()} oninput={on_proxy_host}
+                                <input aria-label="Advertised proxy host" type="text" value={form.proxy_host.value().to_owned()} oninput={on_proxy_host}
                                     placeholder="e.g. 192.168.1.10:8100"
                                     class="shadow-sm appearance-none border rounded-sm w-full py-2 px-3 text-gray-700 leading-tight focus:outline-hidden focus:shadow-outline" />
+                                if form.proxy_host == PacText::EmptyEntry {
+                                    <button type="button" class="mt-1 text-sm text-blue-600 underline"
+                                        onclick={ctx.link().callback(|_| Message::UpdateProxyHost(String::new()))}>
+                                        {"Remove empty proxy host"}
+                                    </button>
+                                }
                                 <p class="text-gray-400 text-sm mt-1">
-                                    {"host:port emitted as the PROXY directive. Leave blank to use the bind address and proxy port."}
+                                    {"Use host:port. A wildcard bind address requires an explicit destination."}
                                 </p>
                             </div>
                         </div>
@@ -407,9 +492,15 @@ impl Component for PacSettingsPage {
                             {"Local IPs (matched against myIpAddress())"}
                         </label>
                         <textarea
-                            rows="4" value={form.direct_ips.clone()} oninput={on_ips}
+                            rows="4" value={form.direct_ips.value().to_owned()} oninput={on_ips}
                             placeholder="10.0.0.5"
                             class="mt-1 shadow-xs focus:ring-blue-500 focus:border-blue-500 block w-full sm:text-sm border-gray-300 rounded-md" />
+                        if form.direct_ips == PacText::EmptyEntry {
+                            <button type="button" class="mt-1 text-sm text-blue-600 underline"
+                                onclick={ctx.link().callback(|_| Message::UpdateDirectIps(String::new()))}>
+                                {"Remove empty IP entry"}
+                            </button>
+                        }
                     </div>
                     <div class="mt-4">
                         <label class="block text-sm font-medium text-gray-700">
@@ -419,18 +510,27 @@ impl Component for PacSettingsPage {
                             rows="4" value={form.direct_cidrs.clone()} oninput={on_cidrs}
                             placeholder="10.0.0.0 255.0.0.0"
                             class="mt-1 shadow-xs focus:ring-blue-500 focus:border-blue-500 block w-full sm:text-sm border-gray-300 rounded-md" />
-                        if let Some(err) = form.cidrs_error.as_ref() {
+                        if let Some(err) = &form.cidrs_error {
                             <p class="text-red-500 text-xs italic mt-1">{err}</p>
                         }
                     </div>
                     <div class="mt-4">
                         <label class="block text-sm font-medium text-gray-700">
-                            {"FQDNs (host and its subdomains)"}
+                            {"Bypass domains"}
                         </label>
+                        <p class="text-sm text-gray-500 mt-1">
+                            {"Use example.com for the domain and its subdomains. Use *.example.com or .example.com for subdomains only."}
+                        </p>
                         <textarea
-                            rows="4" value={form.direct_fqdns.clone()} oninput={on_fqdns}
+                            aria-label="Bypass domains" rows="4" value={form.direct_fqdns.value().to_owned()} oninput={on_fqdns}
                             placeholder="example.com"
                             class="mt-1 shadow-xs focus:ring-blue-500 focus:border-blue-500 block w-full sm:text-sm border-gray-300 rounded-md" />
+                        if form.direct_fqdns == PacText::EmptyEntry {
+                            <button type="button" class="mt-1 text-sm text-blue-600 underline"
+                                onclick={ctx.link().callback(|_| Message::UpdateDirectFqdns(String::new()))}>
+                                {"Remove empty domain entry"}
+                            </button>
+                        }
                     </div>
                 </fieldset>
 

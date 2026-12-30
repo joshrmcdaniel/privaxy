@@ -557,6 +557,9 @@ impl Configuration {
                 listen_url: None,
                 gui_url: None,
                 pac_enabled: false,
+                pac_serve_mode: PacServeMode::Web,
+                pac_allowed_clients: Vec::new(),
+                pac_host_aliases: Vec::new(),
                 pac_proxy_host: None,
                 pac_direct_ips: Vec::new(),
                 pac_direct_cidrs: std::collections::BTreeMap::new(),
@@ -600,6 +603,76 @@ fn get_base_directory() -> ConfigurationResult<PathBuf> {
 mod tests {
     use super::*;
     use crate::proxy::exclusions::LocalExclusionStore;
+
+    #[tokio::test]
+    async fn public_pac_requires_explicit_clients_and_valid_bypasses() {
+        use crate::management::pac::PacStore;
+        let mut config = Configuration::new_default().await.unwrap();
+        config.network.pac_enabled = true;
+        config.network.pac_serve_mode = PacServeMode::Proxy;
+        config.network.pac_proxy_host = Some("router.test:8100".into());
+        let store = PacStore::new(&config, true, None);
+        assert!(store.get().status.error.is_some());
+        assert!(store.get().script.is_none());
+        config.network.pac_allowed_clients = vec!["192.0.2.0/24".into(), "2001:db8::/64".into()];
+        store.refresh(&config);
+        let saved = store.get();
+        assert!(saved.script.is_some());
+        assert_eq!(saved.clients.len(), 2);
+        config.network.pac_allowed_clients = vec!["192.0.2.0/33".into()];
+        config.network.pac_serve_mode = PacServeMode::Web;
+        store.refresh(&config);
+        assert!(store.get().status.error.is_some());
+        assert_eq!(store.get().status.configured_mode, PacServeMode::Web);
+        assert_eq!(
+            store.get().status.active_listener,
+            Some(PacServeMode::Proxy)
+        );
+        assert_eq!(store.get().script, saved.script);
+        config.network.pac_serve_mode = PacServeMode::Proxy;
+        config.network.pac_allowed_clients = vec!["192.0.2.5".into()];
+        config.network.pac_proxy_host = None;
+        assert!(store.prepare(&config).is_err());
+        config.network.pac_proxy_host = Some("proxy.test:8100".into());
+        for mask in ["-1", "33", "255.0.255.0"] {
+            config
+                .network
+                .pac_direct_cidrs
+                .insert("192.0.2.0".into(), mask.into());
+            assert!(store.prepare(&config).is_err());
+        }
+        config.network.pac_enabled = false;
+        store.refresh(&config);
+        assert!(store.get().script.is_none());
+    }
+
+    #[tokio::test]
+    async fn rejected_headless_switch_keeps_only_the_same_effective_proxy_address() {
+        use crate::management::pac::PacStore;
+        let mut cfg = Configuration::new_default().await.unwrap();
+        cfg.network.bind_addr = "127.0.0.1".into();
+        cfg.network.pac_enabled = true;
+        cfg.network.pac_serve_mode = PacServeMode::Proxy;
+        let moved = PacStore::new(&cfg, true, None);
+        let pinned = PacStore::new(&cfg, true, Some("127.0.0.1".parse().unwrap()));
+        let original = moved.get();
+        assert!(original.script.is_some());
+
+        cfg.network.bind_addr = "127.0.0.2".into();
+        cfg.network.pac_serve_mode = PacServeMode::Web;
+        cfg.network.pac_direct_fqdns.push("invalid..test".into());
+        moved.refresh(&cfg);
+        pinned.refresh(&cfg);
+        let inactive = moved.get();
+        assert!(inactive.status.error.is_some());
+        assert!(inactive.status.active_listener.is_none());
+        assert!(inactive.status.advertised_proxy.is_none());
+        assert!(inactive.script.is_none());
+        let retained = pinned.get();
+        assert!(retained.status.error.is_some());
+        assert_eq!(retained.status.active_listener, Some(PacServeMode::Proxy));
+        assert_eq!(retained.script, original.script);
+    }
 
     #[tokio::test]
     async fn replacing_policy_updates_existing_handles_without_losing_exclusions() {

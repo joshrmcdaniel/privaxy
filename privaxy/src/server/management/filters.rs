@@ -103,7 +103,7 @@ impl PrivaxyHandle {
         // Resolve the CA once for both listeners. A failed edit must not
         // prevent other settings and filters from reloading.
         let ca = self.reload_ca().await;
-        self.0.reload.send_replace(());
+        self.0.request_reload().await;
         let rebuild = self.filter_edit().await?.queue(Vec::new(), None)?;
         ca?;
         Ok(rebuild)

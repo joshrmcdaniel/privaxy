@@ -9,6 +9,7 @@
 use serde::{Deserialize, Serialize};
 
 pub mod auth;
+pub mod control;
 pub mod filters;
 pub mod settings;
 pub mod statistics;

@@ -12,8 +12,8 @@ pub(super) fn create_routes(handle: PrivaxyHandle) -> BoxedFilter<(impl Reply,)>
         .and(warp::path::end())
         .and(warp::body::json())
         .and(handle)
-        .then(async |settings, h: PrivaxyHandle| {
-            empty(h.set_pac_settings(settings).await, StatusCode::NO_CONTENT)
+        .then(async |request, h: PrivaxyHandle| {
+            empty(h.update_pac_settings(request).await, StatusCode::NO_CONTENT)
         });
     get.or(put).boxed()
 }

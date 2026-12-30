@@ -1,5 +1,5 @@
 //! Exercise CA changes through the real HTTP API, SIGHUP and fresh CONNECTs.
-#![cfg(unix)]
+#![cfg(all(unix, feature = "web"))]
 mod support;
 
 use openssl::{

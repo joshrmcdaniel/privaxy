@@ -6,6 +6,7 @@ mod blocker_utils;
 mod ca;
 mod cert;
 pub mod configuration;
+mod control;
 mod events;
 mod filter_list;
 mod gui_url;
@@ -17,6 +18,7 @@ mod runtime;
 pub mod statistics;
 mod supervisor;
 mod tls;
+#[cfg(feature = "web")]
 mod web_gui;
 
 pub use events::RequestEvent;
@@ -24,8 +26,9 @@ pub use management::{
     FilterRefresh, ManagementError, PendingRebuild, PrivaxyHandle, SettingsChange,
 };
 pub use runtime::PrivaxyServer;
-pub use supervisor::{run, start_privaxy, start_with_handle};
+pub use supervisor::{run, run_headless, start_privaxy, start_with_handle};
 pub use tls::install_tls_provider;
+#[cfg(feature = "web")]
 pub use web_gui::WEBAPP_FRONTEND_DIR;
 
 /// Custom `getrandom` backend for the `mips{,el}-unknown-linux-gnu` cross

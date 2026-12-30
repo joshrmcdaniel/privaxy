@@ -53,6 +53,12 @@ pub struct NetworkResponse {
     pub gui_url: Option<String>,
     #[serde(default)]
     pub pac_enabled: bool,
+    #[serde(default, skip_serializing_if = "PacServeMode::is_web")]
+    pub pac_serve_mode: PacServeMode,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub pac_allowed_clients: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub pac_host_aliases: Vec<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub pac_proxy_host: Option<String>,
     #[serde(default)]
@@ -92,8 +98,38 @@ pub struct CaRequest {
     pub ca_private_key_path: Option<String>,
 }
 
+#[derive(Debug, Clone, Copy, Default, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "lowercase")]
+pub enum PacServeMode {
+    #[default]
+    Web,
+    Proxy,
+}
+
+impl PacServeMode {
+    pub fn is_web(&self) -> bool {
+        *self == Self::Web
+    }
+}
+
+#[derive(Debug, Clone, Deserialize, Serialize, PartialEq, Eq)]
+pub struct PacStatus {
+    pub enabled: bool,
+    pub configured_mode: PacServeMode,
+    pub active_listener: Option<PacServeMode>,
+    pub advertised_proxy: Option<String>,
+    pub error: Option<String>,
+}
+
 #[derive(Debug, Clone, Default, Deserialize, Serialize, PartialEq, Eq)]
 pub struct PacSettings {
+    /// Omitted hosting fields preserve the operator's existing policy.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pac_serve_mode: Option<PacServeMode>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pac_allowed_clients: Option<Vec<String>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pac_host_aliases: Option<Vec<String>>,
     pub pac_enabled: bool,
     #[serde(default)]
     pub pac_proxy_host: Option<String>,
@@ -103,6 +139,16 @@ pub struct PacSettings {
     pub pac_direct_cidrs: BTreeMap<String, String>,
     #[serde(default)]
     pub pac_direct_fqdns: Vec<String>,
+}
+
+/// A conditional save compares the complete previous PAC settings under the
+/// daemon's save lock. Legacy requests contain just the flat settings fields.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct UpdatePacRequest {
+    #[serde(flatten)]
+    pub settings: PacSettings,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expected: Option<Box<PacSettings>>,
 }
 
 /// A configurable log verbosity, persisted in the configuration and selectable

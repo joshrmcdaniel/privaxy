@@ -1,6 +1,6 @@
 //! One daemon, two callers. Use only a temporary configuration and loopback
 //! origins. The background supervisor owns signals for the lifetime of this test.
-#![cfg(unix)]
+#![cfg(all(unix, feature = "web"))]
 #[allow(dead_code)]
 mod support;
 
@@ -157,6 +157,168 @@ async fn direct_and_http_management_share_one_runtime() {
     assert_eq!(saved.ca, other);
     assert_eq!(saved.network.pac_enabled, pac.pac_enabled);
     assert_eq!(handle.ca_certificate().await.unwrap(), expected);
+
+    wait_status(&admin.client, &admin.web, 200).await;
+    conditional_pac_saves(&handle, &admin).await;
+    disabled_pac_allows_network_edits(&handle, &admin).await;
+}
+
+async fn conditional_pac_saves(h: &PrivaxyHandle, admin: &Admin) {
+    let path = "settings/pac";
+    admin
+        .send(
+            Method::PUT,
+            path,
+            json!({"pac_enabled":true, "pac_serve_mode":"web"}),
+            204,
+        )
+        .await;
+    let original = admin.get(path).await;
+    let draft = json!({"expected":original, "pac_enabled":true, "pac_direct_fqdns":["draft.test"]});
+    let mut current = h.pac_settings().await.unwrap();
+    current.pac_enabled = false;
+    h.set_pac_settings(current.clone()).await.unwrap();
+    admin.send(Method::PUT, path, draft, 409).await;
+    assert_eq!(h.pac_settings().await.unwrap(), current);
+    assert!(h.pac_status().active_listener.is_none());
+
+    // A concurrent change to a field hidden by the browser also conflicts.
+    let mut draft =
+        json!({"expected":current, "pac_enabled":false, "pac_direct_fqdns":["draft.test"]});
+    current.pac_host_aliases = Some(vec!["new.test".into()]);
+    h.set_pac_settings(current.clone()).await.unwrap();
+    admin.send(Method::PUT, path, draft.clone(), 409).await;
+    assert_eq!(h.pac_settings().await.unwrap(), current);
+
+    // The comparison and publication must be serialized with other saves.
+    draft["expected"] = admin.get(path).await;
+    let mut second = draft.clone();
+    second["pac_direct_fqdns"] = json!(["another.test"]);
+    let (a, b) = tokio::join!(
+        admin.request(Method::PUT, path).json(&draft).send(),
+        admin.request(Method::PUT, path).json(&second).send(),
+    );
+    let winner = match (a.unwrap().status().as_u16(), b.unwrap().status().as_u16()) {
+        (204, 409) => draft,
+        (409, 204) => second,
+        statuses => panic!("unexpected concurrent save results: {statuses:?}"),
+    };
+    let saved = admin.get(path).await;
+    assert_eq!(saved["pac_direct_fqdns"], winner["pac_direct_fqdns"]);
+    assert_eq!(saved["pac_host_aliases"], json!(["new.test"]));
+    let script = h.export_pac().await.unwrap();
+    assert!(script.contains(saved["pac_direct_fqdns"][0].as_str().unwrap()));
+}
+
+async fn disabled_pac_allows_network_edits(h: &PrivaxyHandle, admin: &Admin) {
+    let valid = json!({"pac_enabled":true,"pac_serve_mode":"web",
+        "pac_host_aliases":["local.test"],"pac_allowed_clients":["192.0.2.0/24"]});
+    admin
+        .send(Method::PUT, "settings/pac", valid.clone(), 204)
+        .await;
+    let url = format!("{}/proxy.pac", admin.web);
+    wait_status(&admin.client, &url, 200).await;
+    // Invalid edits must fail atomically even when combined with a disable.
+    let saved = admin.get("settings/pac").await;
+    let script = h.export_pac().await.unwrap();
+    for (field, value) in [
+        ("pac_direct_fqdns", json!(["invalid..test"])),
+        ("pac_direct_cidrs", json!({"192.0.2.0": ""})),
+        ("pac_host_aliases", json!(["bad..test"])),
+    ] {
+        let mut draft = saved.clone();
+        draft["pac_enabled"] = json!(false);
+        draft[field] = value;
+        admin.send(Method::PUT, "settings/pac", draft, 422).await;
+        assert_eq!(admin.get("settings/pac").await, saved);
+        assert_eq!(h.export_pac().await.unwrap(), script);
+        assert!(h.pac_status().error.is_none());
+        assert_eq!(admin.client.get(&url).send().await.unwrap().status(), 200);
+    }
+
+    let mut cfg = Configuration::read_from_home().await.unwrap();
+    cfg.network.pac_direct_fqdns = vec![" invalid..test ".into()];
+    disable_rejected_pac(h, admin, &cfg).await;
+
+    admin.send(Method::PUT, "settings/pac", valid, 204).await;
+    cfg.network.pac_direct_fqdns.clear();
+    cfg.network
+        .pac_direct_cidrs
+        .insert("192.0.2.0".into(), String::new());
+    disable_rejected_pac(h, admin, &cfg).await;
+
+    let mut network = admin.get("settings/network").await;
+    network["gui_url"] = json!("http://ui.test");
+    admin
+        .send(Method::PUT, "settings/network", network, 204)
+        .await;
+    let saved = Configuration::read_from_home().await.unwrap().network;
+    assert_eq!(saved.gui_url.as_deref(), Some("http://ui.test"));
+    assert_eq!(saved.pac_direct_cidrs, cfg.network.pac_direct_cidrs);
+    assert!(!saved.pac_enabled);
+    assert!(h.pac_status().active_listener.is_none());
+    assert!(h.pac_status().error.is_some());
+    assert!(h.export_pac().await.is_err());
+}
+
+async fn disable_rejected_pac(h: &PrivaxyHandle, admin: &Admin, cfg: &Configuration) {
+    let url = format!("{}/proxy.pac", admin.web);
+    wait_status(&admin.client, &url, 200).await;
+    cfg.save().await.unwrap();
+    h.reload().await.unwrap().wait().await.unwrap();
+    assert!(h.pac_status().error.is_some());
+    wait_status(&admin.client, &url, 200).await;
+
+    // The form round-trips the invalid rule. Disabling must withdraw both URLs.
+    let mut form = admin.get("settings/pac").await;
+    form["pac_enabled"] = json!(false);
+    let expected = form.clone();
+    // The browser omits listener policy, including on retries.
+    for field in ["pac_serve_mode", "pac_host_aliases", "pac_allowed_clients"] {
+        form.as_object_mut().unwrap().remove(field);
+    }
+    let mut changed = form.clone();
+    changed["pac_proxy_host"] = json!("other.test:3128");
+    admin.send(Method::PUT, "settings/pac", changed, 422).await;
+    assert_eq!(admin.client.get(&url).send().await.unwrap().status(), 200);
+    admin
+        .send(Method::PUT, "settings/pac", form.clone(), 204)
+        .await;
+    assert_eq!(admin.get("settings/pac").await, expected);
+    for path in ["proxy.pac", "wpad.dat"] {
+        assert_eq!(
+            admin
+                .client
+                .get(format!("{}/{path}", admin.web))
+                .send()
+                .await
+                .unwrap()
+                .status(),
+            404
+        );
+    }
+    assert!(h.export_pac().await.is_err());
+    admin
+        .send(Method::PUT, "settings/pac", form.clone(), 204)
+        .await;
+    assert_eq!(admin.get("settings/pac").await, expected);
+    assert!(h.export_pac().await.is_err());
+    form["pac_enabled"] = json!(true);
+    admin
+        .send(Method::PUT, "settings/pac", form.clone(), 422)
+        .await;
+    // Explicit edits while off must still reject new malformed rules.
+    form["pac_enabled"] = json!(false);
+    form["pac_direct_cidrs"] = json!({});
+    form["pac_direct_fqdns"] = json!(["*..other.test"]);
+    admin
+        .send(Method::PUT, "settings/pac", form.clone(), 422)
+        .await;
+    form["pac_direct_fqdns"] = json!([]);
+    form["pac_direct_cidrs"] = json!({"198.51.100.0":""});
+    admin.send(Method::PUT, "settings/pac", form, 422).await;
+    assert_eq!(admin.get("settings/pac").await, expected);
+    assert_eq!(admin.client.get(url).send().await.unwrap().status(), 404);
 }
 
 async fn cold_refresh(h: &PrivaxyHandle, lists: &TcpListener, proxy: &Client, fixture: &Fixture) {
@@ -451,6 +613,17 @@ async fn policy(h: &PrivaxyHandle, admin: &Admin, fixture: &Fixture, cfg: &Confi
         admin.get("settings/pac").await,
         json!(h.pac_settings().await.unwrap())
     );
+    // A client using the old form must not switch listeners or clear the
+    // proxy download policy when it saves a PAC edit.
+    admin
+        .send(
+            Method::PUT,
+            "settings/pac",
+            json!({"pac_enabled":true, "pac_serve_mode":"proxy",
+                "pac_allowed_clients":["127.0.0.1"], "pac_host_aliases":["router.test"]}),
+            204,
+        )
+        .await;
     admin
         .send(
             Method::PUT,
@@ -460,6 +633,10 @@ async fn policy(h: &PrivaxyHandle, admin: &Admin, fixture: &Fixture, cfg: &Confi
         )
         .await;
     assert!(!h.pac_settings().await.unwrap().pac_enabled);
+    let saved = admin.get("settings/pac").await;
+    assert_eq!(saved["pac_serve_mode"], "proxy");
+    assert_eq!(saved["pac_allowed_clients"], json!(["127.0.0.1"]));
+    assert_eq!(saved["pac_host_aliases"], json!(["router.test"]));
     let network = h.network_settings().await.unwrap();
     assert_eq!(admin.get("settings/network").await, json!(network));
     let invalid = UpdateNetworkRequest {

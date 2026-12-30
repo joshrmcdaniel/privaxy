@@ -1,7 +1,6 @@
 //! TCP listener for proxied requests. Each generation drains before rebinding.
 use super::{upstream::UpstreamClients, userscripts::UserScriptContext};
 use crate::{
-    cert::CertCache,
     configuration::Configuration,
     gui_url::WebGuiUrl,
     runtime::{bind_listener, Runtime},
@@ -15,14 +14,14 @@ use std::{net::SocketAddr, time::Duration};
 pub(crate) async fn serve(
     runtime: &Runtime,
     config: &Configuration,
-    cert_cache: &CertCache,
+    initial: bool,
     proxy_server_addr: SocketAddr,
     web_gui_url: Option<WebGuiUrl>,
     reload: impl std::future::Future<Output = ()>,
-) {
+) -> Result<(), String> {
     let server = &runtime.server;
-    let clients = UpstreamClients::new(runtime.client.clone())
-        .expect("failed to load native root certificates");
+    let clients = UpstreamClients::new(runtime.client.clone(), runtime.proxy_address.clone())
+        .map_err(|error| format!("Failed to load native root certificates: {error}"))?;
     let scriptlet_debug_logging = config.debug.scriptlet_console_logging;
     // The key used to issue and verify userscript capabilities stays the
     // same for every request in this listener generation.
@@ -37,9 +36,23 @@ pub(crate) async fn serve(
     // and drive each one with hyper-util's auto (HTTP/1+2) builder. The old
     // `Server::tcp_keepalive`/`http1_*` knobs are reproduced below.
     tokio::pin!(reload);
-    let Some(listener) = bind_listener("proxy", proxy_server_addr, &mut reload).await else {
-        return;
+    let listener = if initial && runtime.headless {
+        tokio::net::TcpListener::bind(proxy_server_addr)
+            .await
+            .map_err(|error| {
+                format!("Unable to start headless proxy on {proxy_server_addr}: {error}")
+            })?
+    } else {
+        let Some(listener) = bind_listener("proxy", proxy_server_addr, &mut reload).await else {
+            return Ok(());
+        };
+        listener
     };
+    let v6_only = proxy_server_addr.is_ipv6()
+        && socket2::SockRef::from(&listener)
+            .only_v6()
+            .map_err(|err| format!("Cannot determine proxy socket address families: {err}"))?;
+    runtime.proxy_address.set(proxy_server_addr, v6_only);
     log::info!("Proxy available at http://{}", proxy_server_addr);
 
     let mut builder = auto::Builder::new(TokioExecutor::new());
@@ -71,7 +84,7 @@ pub(crate) async fn serve(
 
                 let client_ip_address = peer_addr.ip();
                 let clients = clients.clone();
-                let cert_cache = cert_cache.clone();
+                let cert_cache = runtime.certificates.clone();
                 let blocker_requester = runtime.blocker.clone();
                 let broadcast_tx = server.requests_broadcast_sender.clone();
                 let statistics = server.statistics.clone();
@@ -82,12 +95,17 @@ pub(crate) async fn serve(
                 // The address the client dialed to reach the proxy is the best
                 // guess for a GUI host when none is configured; it must be read
                 // before the stream is consumed by the connection below.
+                let local_addr = stream.local_addr().ok();
                 let gui_base_url = web_gui_url.as_ref().and_then(|gui| {
-                    gui.base_url(stream.local_addr().ok().map(|addr| addr.ip()))
+                    gui.base_url(local_addr.map(|addr| addr.ip()))
                 });
+                let pac = runtime.pac.clone();
 
                 let service = service_fn(move |req| {
-                    super::serve_mitm_session(
+                    if let Some(response) = super::pac::direct(&req, &pac, proxy_server_addr, local_addr, client_ip_address) {
+                        return futures::future::Either::Left(std::future::ready(Ok(response)));
+                    }
+                    futures::future::Either::Right(super::serve_mitm_session(
                         blocker_requester.clone(),
                         clients.clone(),
                         req,
@@ -101,7 +119,7 @@ pub(crate) async fn serve(
                         tls_failure_store.clone(),
                         gui_base_url.clone(),
                         user_scripts.clone(),
-                    )
+                    ))
                 });
 
                 let connection = builder
@@ -118,5 +136,8 @@ pub(crate) async fn serve(
         }
     }
 
+    runtime.proxy_address.clear();
+    drop(listener);
     graceful.shutdown().await;
+    Ok(())
 }
