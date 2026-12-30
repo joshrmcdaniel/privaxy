@@ -119,8 +119,11 @@ pub(crate) fn tokenize_filter_to(
     );
 }
 
-pub(crate) fn bin_lookup<T: Ord>(arr: &[T], elt: T) -> bool {
-    arr.binary_search(&elt).is_ok()
+pub(crate) fn bin_lookup<T: Ord>(
+    arr: impl crate::flatbuffers::containers::sorted_index::SortedIndex<T>,
+    elt: T,
+) -> bool {
+    crate::flatbuffers::containers::flat_set::FlatSetView::new(arr).contains(elt)
 }
 
 #[cfg(test)]

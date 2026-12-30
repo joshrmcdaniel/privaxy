@@ -7,12 +7,26 @@ use std::panic::{RefUnwindSafe, UnwindSafe};
 // Minimum alignment for the beginning of the flatbuffer data.
 pub(crate) const MIN_ALIGNMENT: usize = 8;
 
-/// Converts a flatbuffers Vector to a slice.
+// FlatBuffers stores scalars in little-endian order. Only on little-endian
+// hosts can we binary-search the backing bytes directly. Vector::get performs
+// the conversion on big-endian hosts without copying the entire index.
+#[cfg(target_endian = "little")]
+pub(crate) type ScalarIndex<'a, T> = &'a [T];
+#[cfg(target_endian = "big")]
+pub(crate) type ScalarIndex<'a, T> = flatbuffers::Vector<'a, T>;
+
+#[cfg(target_endian = "big")]
+pub(crate) fn fb_vector_to_index<T>(vector: flatbuffers::Vector<'_, T>) -> ScalarIndex<'_, T> {
+    vector
+}
+
+/// Converts a little-endian scalar vector to a native slice.
 /// # Safety
 /// This function uses unsafe code to convert flatbuffer vector bytes to a slice.
 /// It asserts the vector data is properly aligned and sized.
 #[inline(always)]
-pub fn fb_vector_to_slice<T>(vector: flatbuffers::Vector<'_, T>) -> &[T] {
+#[cfg(target_endian = "little")]
+pub(crate) fn fb_vector_to_index<T>(vector: flatbuffers::Vector<'_, T>) -> ScalarIndex<'_, T> {
     let bytes = vector.bytes();
 
     const fn static_assert_alignment<T>() {
@@ -41,7 +55,7 @@ pub fn fb_vector_to_slice<T>(vector: flatbuffers::Vector<'_, T>) -> &[T] {
 //    `from_raw` or `from_owned_bytes`, or accepted by `Engine::deserialize` or
 //    `Engine::deserialize_from_owner` after the same-version DAT checksum matched.
 // 2. self.data() is aligned to MIN_ALIGNMENT bytes.
-//    This is necessary for fb_vector_to_slice.
+//    This is necessary for fb_vector_to_index.
 pub(crate) type BytesOwner = Box<dyn AsRef<[u8]> + Send + Sync>;
 
 pub(crate) struct VerifiedFlatbufferMemory {

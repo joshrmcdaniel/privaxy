@@ -9,6 +9,7 @@ use memchr::memmem;
 
 use crate::filters::filter_data_context::DomainId;
 use crate::filters::network::{NetworkFilterMask, NetworkFilterMaskHelper};
+use crate::flatbuffers::containers::sorted_index::SortedIndex;
 use crate::regex_manager::RegexManager;
 use crate::request;
 use crate::utils;
@@ -490,11 +491,11 @@ pub fn check_options(mask: NetworkFilterMask, request: &request::Request) -> boo
 
 #[inline]
 pub fn check_included_domains_mapped<'a>(
-    opt_domains: Option<&[DomainId]>,
+    opt_domains: Option<impl SortedIndex<DomainId> + Copy>,
     hostname_ids: impl FnOnce() -> Option<&'a [DomainId]>,
 ) -> bool {
     // Hostname must be among these domains to match
-    if let Some(included_domains) = opt_domains.as_ref() {
+    if let Some(included_domains) = opt_domains {
         if let Some(ids) = hostname_ids() {
             if ids
                 .iter()
@@ -512,10 +513,10 @@ pub fn check_included_domains_mapped<'a>(
 
 #[inline]
 pub fn check_excluded_domains_mapped<'a>(
-    opt_not_domains: Option<&[DomainId]>,
+    opt_not_domains: Option<impl SortedIndex<DomainId> + Copy>,
     hostname_ids: impl FnOnce() -> Option<&'a [DomainId]>,
 ) -> bool {
-    if let Some(excluded_domains) = opt_not_domains.as_ref() {
+    if let Some(excluded_domains) = opt_not_domains {
         if let Some(ids) = hostname_ids() {
             if ids
                 .iter()

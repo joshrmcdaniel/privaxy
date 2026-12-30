@@ -1,26 +1,31 @@
-# !/bin/sh
+#!/bin/sh
+set -eu
 
-#DEBHELPER#
-if [ -x /etc/init.d/privaxy ]; then
-    update-rc.d privaxy remove
-    rm -f /etc/init.d/privaxy
+hold=/etc/.privaxy-upgrade
+
+case "$1" in
+    abort-upgrade|abort-install)
+        if [ -d "$hold/configuration" ] && [ ! -e /etc/privaxy ] && [ ! -L /etc/privaxy ]; then
+            mv -T "$hold/configuration" /etc/privaxy
+        fi
+        if [ -f "$hold/uid" ] && [ ! -d "$hold/configuration" ]; then
+            rm -f "$hold/uid" "$hold/gid" "$hold/groups" "$hold/enabled"
+            rmdir "$hold"
+        fi
+        ;;
+    remove|purge)
+        if [ -d /run/systemd/system ]; then
+            systemctl daemon-reload
+            systemctl reset-failed privaxy.service >/dev/null 2>&1 || true
+        fi
+        ;;
+esac
+
+# Only an explicit purge discards the CA, account, subscriptions and history.
+if [ "$1" = purge ]; then
+    if id -u privaxy >/dev/null 2>&1; then
+        userdel privaxy
+    fi
+    # A purge between unpack and configure can leave the only copy in hold.
+    rm -rf /etc/privaxy "$hold"
 fi
-
-if systemctl is-enabled --quiet privaxy; then
-    systemctl disable privaxy
-fi
-
-if systemctl status privaxy >/dev/null 2>&1 ; then
-    systemctl stop privaxy
-    systemctl disable privaxy
-    rm -f /lib/systemd/system/privaxy.service
-    systemctl daemon-reload
-    systemctl reset-failed
-fi
-
-if id -u privaxy >/dev/null 2>&1 ; then
-    deluser --quiet privaxy
-    rm -rf /etc/privaxy
-fi
-
-exit 0

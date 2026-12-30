@@ -29,6 +29,7 @@ features, dependency updates, an improved UI, and server-friendly configuration 
 - [Headless operation](#headless-operation)
   - [Local administration](#local-administration)
   - [CLI reference and automation](docs/cli.md)
+  - [Resource measurements, upgrades and rollback](docs/phase-6-deployment.md)
   - [PAC and WPAD on the proxy port](#pac-and-wpad-on-the-proxy-port)
 - [Setup](#setup)
   - [First-run web UI](#1-first-run-web-ui)
@@ -284,15 +285,22 @@ from [GitHub Releases](https://github.com/joshrmcdaniel/privaxy/releases).
 
 ### Debian/Ubuntu
 
-Download and install the .deb from the release
+Download the release `.deb`. Stop the service and back up its state before
+upgrading. Older package hooks could erase `/etc/privaxy` on upgrade.
+Read the [migration and rollback notes](docs/phase-6-deployment.md#deployment-and-rollback)
+before replacing the package.
 
 ### RHEL/Fedora/Rocky
 
-Download and install the .rpm from the release
+Install the release `.rpm` with `dnf install` and its local path. Upgrade in place.
+Removing the RPM deletes `/etc/privaxy`.
 
 ### MIPS
 
-Download and install the deb/rpm/binary with mips in the name
+Match the CPU byte order (`mips` or `mipsel`) and libc (GNU or musl).
+The [deployment checks](docs/phase-6-deployment.md#what-was-tested) cover
+all four combinations under QEMU. Earlier big-endian builds could report
+healthy lists while forwarding blocked requests.
 
 ### Docker
 
@@ -464,6 +472,8 @@ allows loopback clients only. This list controls PAC downloads only.
 for wildcard binds such as `0.0.0.0` or `::`, including for export. Setting
 `pac_serve_mode = "web"` restores web-only hosting. Privaxy leaves DHCP
 and DNS discovery to the network administrator.
+See the [router and pfSense examples](docs/phase-6-deployment.md#pac-and-wpad-on-a-trusted-lan)
+for DHCP, DNS and client fallback behavior.
 
 In `pac_direct_fqdns`, a plain name such as `example.com` bypasses the proxy
 for that domain and its subdomains. Use `*.example.com` or `.example.com`
