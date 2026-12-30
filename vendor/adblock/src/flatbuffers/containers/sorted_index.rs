@@ -9,7 +9,7 @@ pub(crate) trait SortedIndex<I>: FbIndex<I> {
         F: FnMut(&I) -> bool;
 }
 
-// Implementation for slices. Prefer using this with fb_vector_to_slice
+// Implementation for slices. Prefer using this with fb_vector_to_index
 // if possible, because it faster than getting values with flatbuffer's
 // get method.
 impl<I: Ord + Copy> SortedIndex<I> for &[I] {

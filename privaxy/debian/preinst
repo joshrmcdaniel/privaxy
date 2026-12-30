@@ -1,0 +1,39 @@
+#!/bin/sh
+set -eu
+
+# dpkg still runs the *old* postrm after unpacking the new files. Releases
+# with the malformed shebang unconditionally deleted the service account
+# and its home, even on upgrade. Protect that tree before the old hook runs.
+state=/etc/privaxy
+hold=/etc/.privaxy-upgrade
+old=/var/lib/dpkg/info/privaxy.postrm
+if [ "$1" = upgrade ] && [ -f "$old" ] &&
+    grep -qx '# !/bin/sh' "$old" && grep -Fq 'rm -rf /etc/privaxy' "$old" &&
+    id -u privaxy >/dev/null 2>&1; then
+    # Only rename an ordinary directory. Moving a mount could copy or
+    # partially remove live data, and moving a symlink would not protect it.
+    if [ -L "$state" ] || { [ -e "$state" ] && [ ! -d "$state" ]; } ||
+        [ ! -r /proc/self/mountinfo ] ||
+        grep -Eq '^[^ ]+ [^ ]+ [^ ]+ [^ ]+ /etc/privaxy(/| )' /proc/self/mountinfo; then
+        echo "Privaxy cannot safely move the configuration for this legacy upgrade. Back up the data and detach mounts or links under /etc/privaxy first." >&2
+        exit 1
+    fi
+    if [ -d /run/systemd/system ] && systemctl is-active --quiet privaxy.service; then
+        systemctl stop privaxy.service
+    fi
+    # Never overwrite a backup left by an interrupted upgrade.
+    mkdir -m 0700 "$hold"
+    id -u privaxy > "$hold/uid"
+    id -g privaxy > "$hold/gid"
+    # deluser removes supplementary memberships too. Record only local
+    # assignments, with both identifiers so a reused group cannot gain access.
+    awk -F: '$4 ~ /(^|,)privaxy(,|$)/ { print $1 ":" $3 }' /etc/group > "$hold/groups"
+    # The legacy hook also disables an enabled unit, even when it is stopped.
+    if command -v systemctl >/dev/null; then
+        systemctl is-enabled privaxy.service > "$hold/enabled" 2>/dev/null || true
+    fi
+    # Preserve the service IDs even with a custom PRIVAXY_BASE_PATH.
+    if [ -d "$state" ]; then
+        mv -T "$state" "$hold/configuration"
+    fi
+fi

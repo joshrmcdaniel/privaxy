@@ -428,6 +428,10 @@ jobs:
           cargo tree --locked -p privaxy --no-default-features --edges normal,build --prefix none > /tmp/embedded-deps
           if grep -E '^(warp|web_frontend|tokio-tungstenite) v' /tmp/embedded-deps; then exit 1; fi
           cargo build --locked -p privaxy --release --no-default-features
+      - name: Exercise the embedded proxy, local CLI, live events and PAC
+        run: |
+          python3 -B privaxy/tests/measure_startup.py target/release/privaxy \
+            --mode embedded --pac all --runs 1 --requests 100 --cli-calls 3
       - run: cargo clippy --locked -p privaxy --no-default-features --all-targets -- -D warnings
       - uses: actions/setup-node@v4
         with:
@@ -495,6 +499,12 @@ jobs:
           CC_aarch64_unknown_linux_musl: musl-gcc
         run: cargo auditable build --locked --release --target "$RUST_TARGET" --bin privaxy --target-dir target
 
+      - name: Verify web and headless restarts with the same data
+        if: matrix.arch == 'x86_64' && matrix.libc == 'gnu'
+        run: |
+          python3 -B privaxy/tests/test_deployment.py
+          python3 -B privaxy/tests/check_deployment.py "target/$RUST_TARGET/release/privaxy"
+
       - name: Install packaging tools
         if: env.BUILD_PACKAGES == 'true'
         uses: taiki-e/install-action@v2
@@ -509,6 +519,9 @@ jobs:
                 "target/$RUST_TARGET/release/"privaxy-*.rpm
           cargo deb --no-build -p privaxy --target "$RUST_TARGET" -o "target/$RUST_TARGET/release"
           cargo generate-rpm -p privaxy --target "$RUST_TARGET" -o "target/$RUST_TARGET/release"
+      - name: Verify Debian upgrade and removal preserve state
+        if: env.BUILD_PACKAGES == 'true' && matrix.arch == 'x86_64'
+        run: bash privaxy/tests/check_deb_upgrade.sh "target/$RUST_TARGET/release/"privaxy_*.deb
       - uses: actions/upload-artifact@v4
         if: env.BUILD_PACKAGES == 'true'
         with:
@@ -590,6 +603,12 @@ jobs:
           CROSS_BUILD_ENV_VOLUMES: RUSTC_WORKSPACE_WRAPPER
           CROSS_BUILD_ENV_PASSTHROUGH: RUSTC_WORKSPACE_WRAPPER
         run: cargo-auditable auditable build --locked --release --target ${{ matrix.target }} --bin privaxy --target-dir target
+
+      - name: Verify filtering and restarts under QEMU
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends qemu-user
+          bash privaxy/tests/check_mips.sh "${{ matrix.target }}"
 
       - name: Install packaging tools
         if: ${{ endsWith(matrix.target, '-linux-gnu') }}

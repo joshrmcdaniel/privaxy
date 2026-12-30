@@ -9,6 +9,11 @@ The upstream [MPL-2.0 license](LICENSE) applies.
 
 ## Changes to review on upgrade
 
+- FlatBuffers stores numeric indexes in little-endian order. On big-endian
+  targets the token and domain lookups use the vector's scalar reader for
+  each comparison. Little-endian hosts retain the borrowed slice. The bytes
+  on disk are unchanged. The [MIPS deployment check](../../privaxy/tests/check_mips.sh)
+  verifies actual blocking, forwarding and scoped rules after a list update.
 - [PR #746](https://github.com/brave/adblock-rust/pull/746) supplies the
   approach for parsing `$replace`, a separate network index, deterministic
   ordering and exceptions. [PR #767](https://github.com/brave/adblock-rust/pull/767)

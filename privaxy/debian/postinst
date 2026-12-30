@@ -1,14 +1,53 @@
-# !/bin/sh
+#!/bin/sh
+set -eu
 
-#DEBHELPER#
-
-if ! id -u privaxy >/dev/null 2>&1 ; then
-    useradd -r -d /etc/privaxy -s /usr/sbin/nologin privaxy
-    mkdir -p /etc/privaxy
-    chown privaxy:privaxy /etc/privaxy
+hold=/etc/.privaxy-upgrade
+if [ -f "$hold/uid" ] && [ -f "$hold/gid" ]; then
+    # Reuse the original IDs so ownership inside the tree stays intact.
+    if ! getent group privaxy >/dev/null; then
+        groupadd -r -g "$(cat "$hold/gid")" privaxy
+    fi
+    if ! id -u privaxy >/dev/null 2>&1; then
+        useradd -r -u "$(cat "$hold/uid")" -g privaxy -d /etc/privaxy -s /usr/sbin/nologin privaxy
+    fi
+    test "$(id -u privaxy)" = "$(cat "$hold/uid")"
+    test "$(id -g privaxy)" = "$(cat "$hold/gid")"
+    if [ -s "$hold/groups" ]; then
+        while IFS=: read -r name gid; do
+            if [ "$(getent -s files group "$name" | cut -d: -f3)" != "$gid" ]; then
+                echo "Privaxy group $name (GID $gid) changed during upgrade. Check local group assignments before retrying." >&2
+                exit 1
+            fi
+            usermod -a -G "$name" privaxy
+        done < "$hold/groups"
+    fi
+    if [ -d "$hold/configuration" ]; then
+        # Leave both trees intact if an administrator already restored the data.
+        test ! -e /etc/privaxy && test ! -L /etc/privaxy || exit 1
+        mv -T "$hold/configuration" /etc/privaxy
+    fi
+elif ! id -u privaxy >/dev/null 2>&1; then
+    getent group privaxy >/dev/null || groupadd -r privaxy
+    useradd -r -g privaxy -d /etc/privaxy -s /usr/sbin/nologin privaxy
 fi
 
-mkdir -p /var/log/privaxy
-chown privaxy:privaxy /var/log/privaxy
-
-exit 0
+# On first install, take ownership of a pre-created root-owned directory.
+# Keep existing files, symlink targets and upgrade-time permissions intact.
+if [ ! -d /etc/privaxy ] || { [ -z "${2:-}" ] && [ ! -L /etc/privaxy ] &&
+    [ "$(stat -c %u /etc/privaxy)" = 0 ]; }; then
+    install -d -o privaxy -g privaxy -m 0700 /etc/privaxy
+fi
+install -d -o privaxy -g privaxy /var/log/privaxy
+if [ -d /run/systemd/system ]; then
+    systemctl daemon-reload
+fi
+if [ -f "$hold/uid" ] && [ ! -d "$hold/configuration" ]; then
+    if [ -f "$hold/enabled" ]; then
+        case "$(cat "$hold/enabled")" in
+            enabled) systemctl enable privaxy.service ;;
+            enabled-runtime) systemctl enable --runtime privaxy.service ;;
+        esac
+    fi
+    rm -f "$hold/uid" "$hold/gid" "$hold/groups" "$hold/enabled"
+    rmdir "$hold"
+fi

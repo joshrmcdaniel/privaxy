@@ -2,7 +2,7 @@
 
 use crate::filters::filter_data_context::{DomainId, FilterDataContext, RequestContext};
 use crate::filters::network::{NetworkFilterMask, NetworkFilterMaskHelper, NetworkMatchable};
-use crate::flatbuffers::unsafe_tools::fb_vector_to_slice;
+use crate::flatbuffers::unsafe_tools::{ScalarIndex, fb_vector_to_index};
 
 use crate::regex_manager::RegexManager;
 use crate::resources::PermissionMask;
@@ -130,31 +130,23 @@ impl<'a> FlatNetworkFilter<'a> {
     }
 
     #[inline(always)]
-    pub fn include_domains(&self) -> Option<&[DomainId]> {
-        self.fb_filter
-            .opt_domains()
-            .map(|data| fb_vector_to_slice(data))
+    pub fn include_domains(&self) -> Option<ScalarIndex<'_, DomainId>> {
+        self.fb_filter.opt_domains().map(fb_vector_to_index)
     }
 
     #[inline(always)]
-    pub fn exclude_domains(&self) -> Option<&[DomainId]> {
-        self.fb_filter
-            .opt_not_domains()
-            .map(|data| fb_vector_to_slice(data))
+    pub fn exclude_domains(&self) -> Option<ScalarIndex<'_, DomainId>> {
+        self.fb_filter.opt_not_domains().map(fb_vector_to_index)
     }
 
     #[inline(always)]
-    pub fn include_to_domains(&self) -> Option<&[DomainId]> {
-        self.fb_filter
-            .opt_to_domains()
-            .map(|data| fb_vector_to_slice(data))
+    pub fn include_to_domains(&self) -> Option<ScalarIndex<'_, DomainId>> {
+        self.fb_filter.opt_to_domains().map(fb_vector_to_index)
     }
 
     #[inline(always)]
-    pub fn exclude_to_domains(&self) -> Option<&[DomainId]> {
-        self.fb_filter
-            .opt_not_to_domains()
-            .map(|data| fb_vector_to_slice(data))
+    pub fn exclude_to_domains(&self) -> Option<ScalarIndex<'_, DomainId>> {
+        self.fb_filter.opt_not_to_domains().map(fb_vector_to_index)
     }
 
     #[inline(always)]
