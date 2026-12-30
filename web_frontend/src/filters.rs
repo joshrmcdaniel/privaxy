@@ -4,9 +4,9 @@ use crate::filter_failures::FilterFailuresPanel;
 use crate::filterlists::SearchFilterList;
 use crate::{api, failure_banner, save_button, submit_banner, ApiError};
 use gloo_net::http::Request;
-use serde::{Deserialize, Serialize};
-use serde_with::{serde_as, DisplayFromStr};
-use std::fmt::Debug;
+use privaxy_types::filters::{
+    FilterGroup, FilterRequest, FilterResponse, RefreshFiltersResponse, UpdateFilterStatusRequest,
+};
 use url::Url;
 use wasm_bindgen_futures::spawn_local;
 use web_sys::{HtmlInputElement, HtmlSelectElement};
@@ -14,44 +14,10 @@ use yew::prelude::*;
 use yew::InputEvent;
 use yew::{html, Callback, Component, Context, Html};
 
-#[derive(Debug, Clone, Copy, Deserialize, Serialize, PartialEq, Eq)]
-pub enum FilterGroup {
-    Default,
-    Regional,
-    Ads,
-    Privacy,
-    Malware,
-    Social,
-}
-
 #[derive(Properties, PartialEq)]
 pub struct Props {
     pub state: save_button::SaveButtonState,
     pub on_changed: Callback<()>,
-}
-
-impl FilterGroup {
-    pub fn as_str(&self) -> &'static str {
-        match self {
-            FilterGroup::Default => "Default",
-            FilterGroup::Regional => "Regional",
-            FilterGroup::Ads => "Ads",
-            FilterGroup::Privacy => "Privacy",
-            FilterGroup::Malware => "Malware",
-            FilterGroup::Social => "Social",
-        }
-    }
-
-    pub fn values() -> Vec<Self> {
-        vec![
-            FilterGroup::Default,
-            FilterGroup::Regional,
-            FilterGroup::Ads,
-            FilterGroup::Privacy,
-            FilterGroup::Malware,
-            FilterGroup::Social,
-        ]
-    }
 }
 
 pub enum AddFilterMessage {
@@ -64,27 +30,6 @@ pub enum AddFilterMessage {
     CategoryChanged(FilterGroup),
     UrlChanged(String),
     TitleChanged(String),
-}
-
-#[serde_as]
-#[derive(Debug, Clone, Deserialize, Serialize, PartialEq, Eq)]
-pub struct AddFilterRequest {
-    enabled: bool,
-    title: String,
-    group: FilterGroup,
-    #[serde_as(as = "DisplayFromStr")]
-    url: Url,
-}
-
-impl AddFilterRequest {
-    pub fn new(title: String, group: FilterGroup, url: Url) -> Self {
-        Self {
-            enabled: true,
-            title,
-            group,
-            url,
-        }
-    }
 }
 
 pub struct AddFilterComponent {
@@ -145,7 +90,7 @@ impl Component for AddFilterComponent {
 
                 self.saving = true;
                 self.show_error = false;
-                let request_body = AddFilterRequest {
+                let request_body = FilterRequest {
                     enabled: true,
                     title: if title.is_empty() {
                         self.url.clone()
@@ -343,87 +288,31 @@ impl Component for AddFilterComponent {
     }
 }
 
-#[derive(Deserialize, Clone, PartialEq, Eq)]
-pub struct Filter {
-    enabled: bool,
-    pub title: String,
-    group: FilterGroup,
-    file_name: String,
-    pub url: String,
-    /// Whether this is one of the built-in lists shipped with the package;
-    /// those can only be enabled/disabled, never edited or removed.
-    pub is_default: bool,
-}
-
-impl Filter {
-    pub fn new(title: String, group: FilterGroup, file_name: String) -> Self {
-        Self {
-            enabled: true,
-            title,
-            group,
-            file_name,
-            url: String::new(),
-            is_default: false,
-        }
-    }
-}
-
-impl std::fmt::Display for Filter {
-    fn fmt(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
-        write!(
-            f,
-            "Filter(Enabled={}, Title={}, Group={:?}, File_name={})",
-            self.enabled, self.title, self.group, self.file_name
-        )
-    }
-}
-
-#[allow(non_snake_case)]
-#[derive(Serialize)]
-pub struct FilterStatusChangeRequest {
-    enabled: bool,
-    file_name: String,
-}
-
-impl FilterStatusChangeRequest {
-    pub fn new(file_name: String, enabled: bool) -> Self {
-        Self { enabled, file_name }
-    }
-}
-
-pub type FilterConfiguration = Vec<Filter>;
-
-#[derive(Debug, Deserialize)]
-pub struct FilterRefreshResult {
-    updated: usize,
-    failed: usize,
-}
-
 pub enum Message {
     Load,
-    Display(FilterConfiguration),
+    Display(Vec<FilterResponse>),
     Failed(String),
     UpdateFilterSelection((String, bool)),
     Save,
-    ChangesSaved(FilterConfiguration),
+    ChangesSaved(Vec<FilterResponse>),
     AckChanges,
-    OpenEdit(Filter),
+    OpenEdit(FilterResponse),
     CloseEdit,
     EditCompleted,
     RefreshLists,
-    RefreshCompleted(Result<FilterRefreshResult, String>),
+    RefreshCompleted(Result<RefreshFiltersResponse, String>),
 }
 
 pub struct Filters {
-    filter_configuration: Option<FilterConfiguration>,
+    filter_configuration: Option<Vec<FilterResponse>>,
     loading: bool,
     saving: bool,
     error: Option<String>,
-    filter_configuration_before_changes: Option<FilterConfiguration>,
+    filter_configuration_before_changes: Option<Vec<FilterResponse>>,
     changes_saved: bool,
-    editing_filter: Option<Filter>,
+    editing_filter: Option<FilterResponse>,
     refreshing: bool,
-    refresh_result: Option<Result<FilterRefreshResult, String>>,
+    refresh_result: Option<Result<RefreshFiltersResponse, String>>,
     refresh_generation: u64,
 }
 
@@ -432,12 +321,12 @@ impl Filters {
         self.filter_configuration != self.filter_configuration_before_changes
     }
     #[allow(dead_code)]
-    pub fn get_filters(&self) -> Vec<Filter> {
+    pub fn get_filters(&self) -> Vec<FilterResponse> {
         self.filter_configuration.as_ref().unwrap().clone()
     }
 
     #[allow(dead_code)]
-    pub fn has_filter(&self, filter: &Filter) -> bool {
+    pub fn has_filter(&self, filter: &FilterResponse) -> bool {
         self.filter_configuration
             .as_ref()
             .unwrap()
@@ -524,7 +413,7 @@ impl Component for Filters {
                 self.changes_saved = false;
                 let request_body = submitted
                     .iter()
-                    .map(|filter| FilterStatusChangeRequest {
+                    .map(|filter| UpdateFilterStatusRequest {
                         enabled: filter.enabled,
                         file_name: filter.file_name.clone(),
                     })
@@ -580,7 +469,7 @@ impl Component for Filters {
                 spawn_local(async move {
                     let result = match Request::post("/api/filters/refresh").send().await {
                         Ok(response) if response.ok() => response
-                            .json::<FilterRefreshResult>()
+                            .json::<RefreshFiltersResponse>()
                             .await
                             .map_err(|err| err.to_string()),
                         Ok(response) => {
@@ -625,7 +514,7 @@ impl Component for Filters {
         log::debug!("Retrieved callback.");
         let save_callback = ctx.link().callback(|_| Message::Save);
         let edit_callback = ctx.link().callback(Message::OpenEdit);
-        let render_category_filter = |filter: &Filter| {
+        let render_category_filter = |filter: &FilterResponse| {
             let filter_file_name = filter.file_name.clone();
             let filter_enabled = filter.enabled;
             let callback_clone = callback.clone();
@@ -669,7 +558,7 @@ impl Component for Filters {
             }
         };
         log::debug!("Rendering category filter.");
-        let render_category = |category: FilterGroup, filters: &FilterConfiguration| {
+        let render_category = |category: FilterGroup, filters: &[FilterResponse]| {
             let category_name = format!("{:?}", category);
             log::debug!("Category filter: {category_name}");
             let filters = filters
@@ -677,15 +566,7 @@ impl Component for Filters {
                 .filter(|filter| filter.group == category)
                 .collect::<Vec<_>>();
 
-            log::debug!("Getting request body");
-            log::debug!(
-                "Filter self: {:?}",
-                filters
-                    .clone()
-                    .into_iter()
-                    .map(|i| i.to_string())
-                    .collect::<String>()
-            );
+            log::debug!("Rendering {} filters for {category}", filters.len());
             html! {
             <fieldset class="mb-8">
                 <legend class="text-lg font-medium text-gray-900">{category_name}</legend>

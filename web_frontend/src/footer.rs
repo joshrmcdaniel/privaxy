@@ -1,43 +1,24 @@
 use crate::api;
 use futures::future::{AbortHandle, Abortable};
 use gloo_timers::callback::Interval;
-use serde::{de::DeserializeOwned, Deserialize};
+use privaxy_types::version::{UpdateCheckResponse, VersionResponse};
+use serde::de::DeserializeOwned;
 use wasm_bindgen_futures::spawn_local;
 use yew::prelude::*;
 
 const UPDATE_CHECK_INTERVAL_MS: u32 = 60 * 60 * 1000;
 
-#[derive(Deserialize)]
-pub struct VersionInfo {
-    version: String,
-    project_url: String,
-}
-
-#[derive(Deserialize)]
-struct ReleaseInfo {
-    version: String,
-    url: String,
-}
-
-#[derive(Deserialize)]
-pub struct UpdateCheck {
-    current_version: String,
-    latest_release: Option<ReleaseInfo>,
-    update_available: bool,
-    checked_at: i64,
-}
-
 pub enum Message {
     LoadVersion,
-    VersionLoaded(Result<VersionInfo, String>),
+    VersionLoaded(Result<VersionResponse, String>),
     Check,
-    Checked(Result<UpdateCheck, String>),
+    Checked(Result<UpdateCheckResponse, String>),
 }
 
 pub struct Footer {
-    version: Option<VersionInfo>,
+    version: Option<VersionResponse>,
     version_error: Option<String>,
-    update: Option<UpdateCheck>,
+    update: Option<UpdateCheckResponse>,
     version_request: Option<AbortHandle>,
     update_request: Option<AbortHandle>,
     _update_interval: Interval,

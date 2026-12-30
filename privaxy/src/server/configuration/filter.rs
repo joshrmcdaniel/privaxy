@@ -13,29 +13,7 @@ mod download;
 use serde_with::{serde_as, DisplayFromStr};
 pub(crate) const FILTERS_DIRECTORY_NAME: &str = "filters";
 
-#[derive(Debug, Clone, Copy, Deserialize, Serialize, PartialEq, Eq)]
-pub enum FilterGroup {
-    Default,
-    Regional,
-    Ads,
-    Privacy,
-    Malware,
-    Social,
-}
-
-impl std::fmt::Display for FilterGroup {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        let name = match self {
-            FilterGroup::Default => "default",
-            FilterGroup::Regional => "regional",
-            FilterGroup::Ads => "ads",
-            FilterGroup::Privacy => "privacy",
-            FilterGroup::Malware => "malware",
-            FilterGroup::Social => "social",
-        };
-        write!(f, "{name}")
-    }
-}
+pub use privaxy_types::filters::FilterGroup;
 
 #[serde_as]
 #[derive(Deserialize, Clone, Debug, PartialEq, Eq)]

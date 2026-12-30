@@ -1,45 +1,35 @@
 use crate::api;
 use gloo_net::http::Request;
-use serde::{Deserialize, Serialize};
-use std::{collections::BTreeMap, net::IpAddr};
+use privaxy_types::statistics::{StatisticsPrivacy, StatisticsSettingsResponse};
+use std::net::IpAddr;
 use wasm_bindgen_futures::spawn_local;
 use web_sys::{HtmlInputElement, HtmlSelectElement, HtmlTextAreaElement};
 use yew::prelude::*;
 
-#[derive(Clone, Debug, Deserialize, Serialize, PartialEq)]
-pub struct StatisticsConfig {
-    pub enabled: bool,
-    pub privacy: String,
-    pub retention_days: u16,
-    pub max_entries: u32,
-    #[serde(default)]
-    pub excluded_domains: Vec<String>,
-    #[serde(default)]
-    pub excluded_clients: Vec<String>,
-    #[serde(default)]
-    pub client_names: BTreeMap<String, String>,
-}
-
-#[derive(Clone, Debug, Default, Deserialize, PartialEq)]
-pub struct HistoryStatus {
-    pub active: bool,
-    pub error: Option<String>,
-    pub dropped_events: u64,
-    pub stored_requests: u64,
-    pub database_bytes: u64,
-}
-
-#[derive(Clone, Deserialize)]
-pub struct StatisticsSettings {
-    pub config: StatisticsConfig,
-    pub status: HistoryStatus,
-}
+const PRIVACY_LEVELS: [(StatisticsPrivacy, &str, &str); 4] = [
+    (StatisticsPrivacy::Full, "full", "Show domains and clients"),
+    (
+        StatisticsPrivacy::HideDomains,
+        "hide_domains",
+        "Hide domains",
+    ),
+    (
+        StatisticsPrivacy::HideDomainsAndClients,
+        "hide_domains_and_clients",
+        "Hide domains and clients",
+    ),
+    (
+        StatisticsPrivacy::Anonymous,
+        "anonymous",
+        "Anonymous — no saved history",
+    ),
+];
 
 pub enum Message {
     Load,
-    Loaded(Result<StatisticsSettings, String>),
+    Loaded(Result<StatisticsSettingsResponse, String>),
     Enabled(bool),
-    Privacy(String),
+    Privacy(StatisticsPrivacy),
     Days(String),
     Limit(String),
     Exclusions(String),
@@ -49,14 +39,14 @@ pub enum Message {
     AddClient,
     RemoveClient(usize),
     Save,
-    Saved(Result<StatisticsSettings, String>),
+    Saved(Result<StatisticsSettingsResponse, String>),
     ConfirmClear(bool),
     Clear,
     Cleared(Result<(), String>),
 }
 
 pub struct StatisticsSettingsPage {
-    settings: Option<StatisticsSettings>,
+    settings: Option<StatisticsSettingsResponse>,
     days: String,
     limit: String,
     exclusions: String,
@@ -107,12 +97,18 @@ impl Component for StatisticsSettingsPage {
                         self.days = settings.config.retention_days.to_string();
                         self.limit = settings.config.max_entries.to_string();
                         self.exclusions = settings.config.excluded_domains.join("\n");
-                        self.client_exclusions = settings.config.excluded_clients.join("\n");
+                        self.client_exclusions = settings
+                            .config
+                            .excluded_clients
+                            .iter()
+                            .map(ToString::to_string)
+                            .collect::<Vec<_>>()
+                            .join("\n");
                         self.client_names = settings
                             .config
                             .client_names
                             .iter()
-                            .map(|(ip, name)| (ip.clone(), name.clone()))
+                            .map(|(ip, name)| (ip.to_string(), name.clone()))
                             .collect();
                         self.error = settings.status.error.clone();
                         self.settings = Some(settings);
@@ -231,7 +227,7 @@ impl Component for StatisticsSettingsPage {
                     .lines()
                     .map(str::trim)
                     .filter(|s| !s.is_empty())
-                    .map(|address| address.parse::<IpAddr>().map(|ip| ip.to_string()))
+                    .map(str::parse::<IpAddr>)
                     .collect();
                 let Ok(clients) = clients else {
                     self.error = Some(
@@ -258,10 +254,10 @@ impl Component for StatisticsSettingsPage {
                         ));
                         return true;
                     }
-                    let address = address.unwrap().to_string();
+                    let address = address.unwrap();
                     if config
                         .client_names
-                        .insert(address.clone(), name.to_owned())
+                        .insert(address, name.to_owned())
                         .is_some()
                     {
                         self.error = Some(format!("Client {address} has more than one name. Keep one entry per IP address."));
@@ -284,7 +280,7 @@ impl Component for StatisticsSettingsPage {
                             return Err(api::response_error(response).await);
                         }
                         response
-                            .json::<StatisticsSettings>()
+                            .json::<StatisticsSettingsResponse>()
                             .await
                             .map_err(|e| e.to_string())
                     }
@@ -357,8 +353,11 @@ impl Component for StatisticsSettingsPage {
         let on_enabled = ctx.link().callback(|e: Event| {
             Message::Enabled(e.target_unchecked_into::<HtmlInputElement>().checked())
         });
-        let on_privacy = ctx.link().callback(|e: Event| {
-            Message::Privacy(e.target_unchecked_into::<HtmlSelectElement>().value())
+        let on_privacy = ctx.link().batch_callback(|e: Event| {
+            let selected = e.target_unchecked_into::<HtmlSelectElement>().value();
+            PRIVACY_LEVELS.into_iter().find_map(|(level, value, _)| {
+                (selected == value).then_some(Message::Privacy(level))
+            })
         });
         let on_days = ctx.link().callback(|e: InputEvent| {
             Message::Days(e.target_unchecked_into::<HtmlInputElement>().value())
@@ -388,7 +387,9 @@ impl Component for StatisticsSettingsPage {
                     <div class="settings-field-row">
                         <label for="history-privacy" class="settings-field-label">{"Privacy level"}</label>
                         <select id="history-privacy" class="settings-field-control rounded-md border-gray-300 text-sm" onchange={on_privacy}>
-                            {for [("full", "Show domains and clients"), ("hide_domains", "Hide domains"), ("hide_domains_and_clients", "Hide domains and clients"), ("anonymous", "Anonymous — no saved history")].into_iter().map(|(value, label)| html! {<option value={value} selected={config.privacy == value}>{label}</option>})}
+                            {for PRIVACY_LEVELS.into_iter().map(|(level, value, label)| html! {
+                                <option value={value} selected={config.privacy == level}>{label}</option>
+                            })}
                         </select>
                     </div>
                     <p class="settings-field-help text-sm text-gray-500">{"Hiding domains also hides endpoints. Hidden identifiers are removed before collection. While enabled, increasing privacy also removes those identifiers from saved history. They cannot be recovered by lowering privacy. Anonymous mode keeps only session counters and does not record history."}</p>

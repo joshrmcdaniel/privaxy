@@ -52,6 +52,7 @@ name = "privaxy"
 path = "src/server/lib.rs"
 
 [dependencies]
+privaxy-types = { path = "../privaxy-types" }
 hyper = { version = "1.13.1", features = ["full"] }
 hyper-util = { version = "0.1.23", features = [
   "client-legacy",
@@ -147,6 +148,7 @@ redb = "=4.2.0"
 
 [dev-dependencies]
 h2 = "0.4.21"
+tokio-tungstenite = { version = "0.29.0", default-features = false, features = ["handshake"] }
 
 # getrandom 0.3/0.4 call the libc `getrandom()` wrapper on
 # mips{,el}-unknown-linux-gnu, but the cross-toolchain's pre-2.25 glibc doesn't

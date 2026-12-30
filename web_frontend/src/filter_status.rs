@@ -1,22 +1,16 @@
 use crate::{api, settings::SettingsRoute};
 use futures::future::{AbortHandle, Abortable};
 use gloo_timers::future::TimeoutFuture;
-use serde::Deserialize;
+use privaxy_types::filters::FilterStatusResponse;
 use wasm_bindgen_futures::spawn_local;
 use yew::prelude::*;
 use yew_router::prelude::Link;
-
-#[derive(Deserialize, PartialEq)]
-struct FilterStatus {
-    response_rule_limit: usize,
-    disabled_response_modifiers: Vec<String>,
-}
 
 /// Subscription refreshes and SIGHUP can change the active engine even when
 /// the operator has no settings page open.
 #[function_component(FilterLimitWarning)]
 pub fn filter_limit_warning() -> Html {
-    let status = use_state_eq(|| None::<FilterStatus>);
+    let status = use_state_eq(|| None::<FilterStatusResponse>);
     {
         let status = status.clone();
         use_effect_with((), move |_| {

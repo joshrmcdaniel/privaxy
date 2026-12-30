@@ -1,58 +1,35 @@
 use crate::{api, logs::LogStream};
 use gloo_net::http::Request;
-use serde::{Deserialize, Serialize};
+use privaxy_types::settings::{DebugSettings, LogLevel};
 use wasm_bindgen_futures::spawn_local;
 use web_sys::{HtmlInputElement, HtmlSelectElement, HtmlTextAreaElement};
 use yew::prelude::*;
 use yew::{html, Component, Context, Html};
 
-/// Selectable log verbosities, matching the backend `logging::LogLevel`
-/// (serialized lowercase).
-const LOG_LEVELS: [&str; 6] = ["off", "error", "warn", "info", "debug", "trace"];
-
-fn default_log_level() -> String {
-    "info".to_string()
-}
-
-/// Mirrors the backend `configuration::DebugConfig`.
-#[derive(Debug, Clone, Deserialize, Serialize, PartialEq, Eq)]
-pub struct DebugConfig {
-    #[serde(default)]
-    pub scriptlet_console_logging: bool,
-    #[serde(default = "default_log_level")]
-    pub log_level: String,
-    #[serde(default)]
-    pub log_excluded_domains: Vec<String>,
-    #[serde(default)]
-    pub log_excluded_messages: Vec<String>,
-}
-
-impl Default for DebugConfig {
-    fn default() -> Self {
-        Self {
-            scriptlet_console_logging: false,
-            log_level: default_log_level(),
-            log_excluded_domains: Vec::new(),
-            log_excluded_messages: Vec::new(),
-        }
-    }
-}
+const LOG_LEVELS: [(LogLevel, &str); 6] = [
+    (LogLevel::Off, "off"),
+    (LogLevel::Error, "error"),
+    (LogLevel::Warn, "warn"),
+    (LogLevel::Info, "info"),
+    (LogLevel::Debug, "debug"),
+    (LogLevel::Trace, "trace"),
+];
 
 pub enum Message {
     Load,
-    Loaded(DebugConfig),
+    Loaded(DebugSettings),
     ToggleScriptletLogging(bool),
-    SetLogLevel(String),
+    SetLogLevel(LogLevel),
     SetExcludedDomains(String),
     SetExcludedMessages(String),
     SaveExclusions,
-    SaveSucceeded(DebugConfig),
+    SaveSucceeded(DebugSettings),
     SaveFailed(String),
 }
 
 pub struct DebugSettingsPage {
-    config: DebugConfig,
-    remote: DebugConfig,
+    config: DebugSettings,
+    remote: DebugSettings,
     excluded_domains: String,
     excluded_messages: String,
     logs_generation: u64,
@@ -70,8 +47,8 @@ impl Component for DebugSettingsPage {
         ctx.link().send_message(Message::Load);
 
         Self {
-            config: DebugConfig::default(),
-            remote: DebugConfig::default(),
+            config: DebugSettings::default(),
+            remote: DebugSettings::default(),
             excluded_domains: String::new(),
             excluded_messages: String::new(),
             logs_generation: 0,
@@ -195,9 +172,15 @@ impl Component for DebugSettingsPage {
 
         let on_level_change = ctx.link().callback(|e: Event| {
             let select: HtmlSelectElement = e.target_unchecked_into();
-            Message::SetLogLevel(select.value())
+            let value = select.value();
+            let level = LOG_LEVELS
+                .iter()
+                .find(|(_, name)| *name == value)
+                .map(|(level, _)| *level)
+                .unwrap_or_default();
+            Message::SetLogLevel(level)
         });
-        let current_level = self.config.log_level.clone();
+        let current_level = self.config.log_level;
 
         html! {
             <>
@@ -249,9 +232,9 @@ impl Component for DebugSettingsPage {
                                         aria-label="Log level" onchange={on_level_change}
                                         disabled={self.saving}
                                         class="block pl-3 pr-8 py-1.5 text-sm border-gray-300 rounded-md focus:ring-blue-500 focus:border-blue-500">
-                                        { for LOG_LEVELS.iter().map(|level| html! {
-                                            <option value={*level} selected={current_level == *level}>
-                                                { level.to_uppercase() }
+                                        { for LOG_LEVELS.iter().map(|(level, name)| html! {
+                                            <option value={*name} selected={current_level == *level}>
+                                                { name.to_uppercase() }
                                             </option>
                                         }) }
                                     </select>

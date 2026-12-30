@@ -1,28 +1,9 @@
 use gloo_net::http::Request;
-use serde::{Deserialize, Serialize};
+use privaxy_types::auth::{AuthStatusResponse, LoginRequest, SetupRequest};
 use wasm_bindgen_futures::spawn_local;
 use web_sys::{HtmlInputElement, SubmitEvent};
 use yew::prelude::*;
 use yew::{html, Callback, Children, Component, Context, Html, Properties};
-
-#[derive(Debug, Clone, Deserialize, PartialEq, Eq)]
-pub struct AuthStatus {
-    pub authenticated: bool,
-    pub setup_required: bool,
-    pub username: Option<String>,
-}
-
-#[derive(Serialize)]
-struct LoginPayload {
-    username: String,
-    password: String,
-}
-
-#[derive(Serialize)]
-struct SetupPayload {
-    username: String,
-    password: String,
-}
 
 #[derive(Debug, Clone, PartialEq)]
 enum GateState {
@@ -35,7 +16,7 @@ enum GateState {
 
 pub enum GateMessage {
     LoadStatus,
-    StatusLoaded(AuthStatus),
+    StatusLoaded(AuthStatusResponse),
     StatusLoadFailed,
     SetupCompleted(String),
     LoginCompleted(String),
@@ -136,12 +117,12 @@ impl Component for AuthGate {
     }
 }
 
-async fn fetch_status() -> Option<AuthStatus> {
+async fn fetch_status() -> Option<AuthStatusResponse> {
     let response = Request::get("/api/auth/status").send().await.ok()?;
     if !response.ok() {
         return None;
     }
-    response.json::<AuthStatus>().await.ok()
+    response.json::<AuthStatusResponse>().await.ok()
 }
 
 #[allow(dead_code)]
@@ -211,7 +192,7 @@ impl Component for LoginPage {
                 self.error = None;
                 let link = ctx.link().clone();
                 let on_login = ctx.props().on_login.clone();
-                let payload = LoginPayload {
+                let payload = LoginRequest {
                     username: self.username.clone(),
                     password: self.password.clone(),
                 };
@@ -343,7 +324,7 @@ impl Component for SetupPage {
                 self.error = None;
                 let link = ctx.link().clone();
                 let on_setup = ctx.props().on_setup.clone();
-                let payload = SetupPayload {
+                let payload = SetupRequest {
                     username: self.username.trim().to_string(),
                     password: self.password.clone(),
                 };
@@ -419,12 +400,8 @@ impl Component for SetupPage {
 }
 
 async fn parse_error_message(response: gloo_net::http::Response) -> String {
-    #[derive(Deserialize)]
-    struct ApiError {
-        error: String,
-    }
     let status = response.status();
-    match response.json::<ApiError>().await {
+    match response.json::<crate::ApiError>().await {
         Ok(payload) => payload.error,
         Err(_) => format!("Request failed ({status})"),
     }

@@ -3,7 +3,7 @@ use crate::exclude::add_exclusion_exact;
 use crate::{failure_banner, ApiError};
 use gloo_net::http::Request;
 use gloo_timers::callback::Interval;
-use serde::Deserialize;
+use privaxy_types::TlsFailureResponse;
 use std::collections::HashSet;
 use wasm_bindgen_futures::spawn_local;
 use yew::{html, Callback, Component, Context, Html, Properties};
@@ -11,15 +11,6 @@ use yew::{html, Callback, Component, Context, Html, Properties};
 const TLS_FAILURES_RESOURCE_URL: &str = "/api/tls-failures";
 const TLS_FAILURES_IGNORE_URL: &str = "/api/tls-failures/ignore";
 const REFRESH_INTERVAL_MILLISECONDS: u32 = 30_000;
-
-#[derive(Debug, Clone, PartialEq, Deserialize)]
-pub struct TlsFailure {
-    pub host: String,
-    pub last_seen: String,
-    pub count: u64,
-    pub likely_pinning: bool,
-    pub last_error: String,
-}
 
 #[derive(Properties, PartialEq)]
 pub struct Props {
@@ -29,7 +20,7 @@ pub struct Props {
 
 pub enum Message {
     Refresh,
-    Loaded(u64, Vec<TlsFailure>),
+    Loaded(u64, Vec<TlsFailureResponse>),
     LoadFailed(String),
     Exclude(String),
     Ignore(String),
@@ -40,7 +31,7 @@ pub enum Message {
 }
 
 pub struct TlsFailuresPanel {
-    failures: Vec<TlsFailure>,
+    failures: Vec<TlsFailureResponse>,
     in_flight: HashSet<String>,
     error_message: Option<String>,
     load_failed: bool,
@@ -81,7 +72,7 @@ impl Component for TlsFailuresPanel {
                 spawn_local(async move {
                     match Request::get(TLS_FAILURES_RESOURCE_URL).send().await {
                         Ok(response) if response.ok() => {
-                            match response.json::<Vec<TlsFailure>>().await {
+                            match response.json::<Vec<TlsFailureResponse>>().await {
                                 Ok(failures) => {
                                     link.send_message(Message::Loaded(generation, failures))
                                 }
@@ -262,7 +253,7 @@ impl Component for TlsFailuresPanel {
 }
 
 impl TlsFailuresPanel {
-    fn render_row(&self, ctx: &Context<Self>, failure: &TlsFailure) -> Html {
+    fn render_row(&self, ctx: &Context<Self>, failure: &TlsFailureResponse) -> Html {
         let is_in_flight = self.in_flight.contains(&failure.host);
         let exclude_state = if is_in_flight {
             ButtonState::Loading

@@ -1,17 +1,9 @@
 use crate::live_stream;
 use futures::future::AbortHandle;
-use serde::Deserialize;
+use privaxy_types::RequestEvent;
 use yew::{html, Component, Context, Html};
 
 const MAX_REQUESTS_SHOWN: usize = 500;
-
-#[derive(Deserialize)]
-pub struct RequestEvent {
-    now: String,
-    method: String,
-    url: String,
-    is_request_blocked: bool,
-}
 
 pub enum Message {
     Received(RequestEvent),

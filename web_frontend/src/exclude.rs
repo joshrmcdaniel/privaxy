@@ -2,6 +2,7 @@ use crate::auth::render_card;
 use crate::button::{ButtonColor, ButtonState, PrivaxyButton};
 use crate::{failure_banner, success_banner, ApiError, Route};
 use gloo_net::http::Request;
+use privaxy_types::AddExclusionResponse;
 use serde::Deserialize;
 use wasm_bindgen_futures::spawn_local;
 use yew::{html, Component, Context, Html};
@@ -12,11 +13,6 @@ const EXCLUSIONS_ADD_URL: &str = "/api/exclusions/add";
 pub(crate) enum AddOutcome {
     Added,
     AlreadyExcluded,
-}
-
-#[derive(Deserialize)]
-struct AddExclusionResponse {
-    added: bool,
 }
 
 /// Adds `host` to the exclusion list; no wildcard prefix is added. The append

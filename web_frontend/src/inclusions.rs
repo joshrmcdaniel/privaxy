@@ -1,18 +1,12 @@
 use crate::save_button::{SaveButton, SaveButtonState};
 use crate::{failure_banner, success_banner, ApiError};
 use gloo_net::http::Request;
-use serde::{Deserialize, Serialize};
+use privaxy_types::InclusionSettings;
 use wasm_bindgen_futures::spawn_local;
 use web_sys::{HtmlInputElement, HtmlTextAreaElement};
 use yew::prelude::*;
 
 const RESOURCE_URL: &str = "/api/inclusions";
-
-#[derive(Clone, Deserialize, Serialize)]
-pub struct InclusionSettings {
-    include_only: bool,
-    inclusions: Vec<String>,
-}
 
 #[derive(Clone, PartialEq)]
 pub struct Form {

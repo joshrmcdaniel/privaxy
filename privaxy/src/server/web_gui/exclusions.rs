@@ -3,7 +3,7 @@ use crate::{
     configuration::Configuration,
     proxy::exclusions::{recommended_exclusions, LocalExclusionStore},
 };
-use serde::Serialize;
+use privaxy_types::AddExclusionResponse;
 use std::{convert::Infallible, sync::Arc};
 use tokio::sync::mpsc::Sender;
 use warp::filters::BoxedFilter;
@@ -12,11 +12,6 @@ use warp::Filter as RouteFilter;
 
 /// The body is a single JSON-encoded hostname; anything bigger is junk.
 const ADD_BODY_LIMIT_BYTES: u64 = 4 * 1024;
-
-#[derive(Debug, Serialize)]
-struct AddExclusionResponse {
-    added: bool,
-}
 
 async fn get_default_exclusions() -> Result<Box<dyn warp::Reply>, Infallible> {
     let defaults = recommended_exclusions().join("\n");

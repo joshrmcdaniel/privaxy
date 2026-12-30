@@ -5,23 +5,12 @@
 
 use crate::{failure_banner, ApiError};
 use gloo_net::http::Request;
-use serde::Serialize;
+use privaxy_types::userscripts::{DeleteUserScriptRequest, UpdateUserScriptRequest};
 use wasm_bindgen_futures::spawn_local;
 use web_sys::HtmlTextAreaElement;
 use yew::prelude::*;
 
 const USERSCRIPTS_RESOURCE_URL: &str = "/api/userscripts";
-
-#[derive(Debug, Serialize)]
-struct UpdateUserScriptRequest {
-    file_name: String,
-    body: String,
-}
-
-#[derive(Debug, Serialize)]
-struct DeleteUserScriptRequest {
-    file_name: String,
-}
 
 #[derive(Properties, PartialEq)]
 pub struct Props {

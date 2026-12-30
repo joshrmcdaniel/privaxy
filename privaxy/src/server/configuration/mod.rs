@@ -144,11 +144,7 @@ impl DebugConfig {
     }
 }
 
-#[derive(Debug, Default, Serialize)]
-pub struct FilterRefreshResult {
-    pub updated: usize,
-    pub failed: usize,
-}
+pub use privaxy_types::filters::RefreshFiltersResponse as FilterRefreshResult;
 
 #[derive(Error, Debug)]
 pub enum PrivaxyError {

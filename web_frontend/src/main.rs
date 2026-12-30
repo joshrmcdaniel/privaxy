@@ -1,5 +1,5 @@
 use gloo_net::http::Request;
-use serde::Deserialize;
+use privaxy_types::ApiError;
 use wasm_bindgen_futures::spawn_local;
 use yew::functional::*;
 use yew::prelude::*;
@@ -35,11 +35,6 @@ mod submit_banner;
 mod tls_failures;
 mod userscript_edit;
 mod userscripts;
-
-#[derive(Debug, Deserialize, Clone)]
-pub(crate) struct ApiError {
-    error: String,
-}
 
 #[derive(Debug, Clone, Copy, PartialEq, Routable)]
 enum Route {

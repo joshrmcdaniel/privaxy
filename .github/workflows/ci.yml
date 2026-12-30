@@ -448,7 +448,7 @@ jobs:
 
       - name: Run backend unit and loopback integration tests
         if: matrix.arch == 'x86_64' && matrix.libc == 'gnu'
-        run: cargo test --locked -p privaxy
+        run: cargo test --locked -p privaxy -p privaxy-types
 
       - name: Install cargo-auditable
         uses: taiki-e/install-action@72c3ce8c13229c05980c8b8d810f42bc12148908 # v2.91.12

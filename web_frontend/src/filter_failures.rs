@@ -7,11 +7,10 @@
 
 use crate::button::{ButtonColor, ButtonState, PrivaxyButton};
 use crate::filter_edit::FilterEditModal;
-use crate::filters::{AddFilterRequest, FilterGroup, FilterStatusChangeRequest};
 use crate::{failure_banner, ApiError};
 use gloo_net::http::Request;
 use gloo_timers::callback::Interval;
-use serde::Deserialize;
+use privaxy_types::filters::{FilterFailureResponse, FilterRequest, UpdateFilterStatusRequest};
 use std::collections::HashSet;
 use url::Url;
 use wasm_bindgen_futures::spawn_local;
@@ -20,18 +19,6 @@ use yew::prelude::*;
 const FILTER_FAILURES_RESOURCE_URL: &str = "/api/filters/failures";
 const FILTERS_RESOURCE_URL: &str = "/api/filters";
 const REFRESH_INTERVAL_MILLISECONDS: u32 = 30_000;
-
-#[derive(Debug, Clone, PartialEq, Deserialize)]
-pub struct FilterFailure {
-    pub file_name: String,
-    pub title: String,
-    pub url: String,
-    pub group: FilterGroup,
-    pub last_error: String,
-    pub last_seen: String,
-    pub count: u64,
-    pub is_default: bool,
-}
 
 #[derive(Properties, PartialEq)]
 pub struct Props {
@@ -45,9 +32,9 @@ pub struct Props {
 
 pub enum Message {
     Refresh,
-    Loaded(u64, Vec<FilterFailure>),
+    Loaded(u64, Vec<FilterFailureResponse>),
     LoadFailed(String),
-    OpenEdit(FilterFailure),
+    OpenEdit(FilterFailureResponse),
     CloseEdit,
     EditCompleted,
     Remove(String),
@@ -58,10 +45,10 @@ pub enum Message {
 }
 
 pub struct FilterFailuresPanel {
-    failures: Vec<FilterFailure>,
+    failures: Vec<FilterFailureResponse>,
     in_flight: HashSet<String>,
     error_message: Option<String>,
-    editing: Option<FilterFailure>,
+    editing: Option<FilterFailureResponse>,
     /// Bumped on every successful edit/removal/disable; a refresh snapshot
     /// fetched under an older generation is stale (it may still contain the
     /// acted-on entry) and is dropped instead of resurrecting removed rows.
@@ -107,7 +94,7 @@ impl Component for FilterFailuresPanel {
                 spawn_local(async move {
                     match Request::get(FILTER_FAILURES_RESOURCE_URL).send().await {
                         Ok(response) if response.ok() => {
-                            match response.json::<Vec<FilterFailure>>().await {
+                            match response.json::<Vec<FilterFailureResponse>>().await {
                                 Ok(failures) => {
                                     link.send_message(Message::Loaded(generation, failures))
                                 }
@@ -174,7 +161,7 @@ impl Component for FilterFailuresPanel {
                         return true;
                     }
                 };
-                let request_body = AddFilterRequest::new(failure.title.clone(), failure.group, url);
+                let request_body = FilterRequest::new(failure.title.clone(), failure.group, url);
                 if !self.in_flight.insert(file_name.clone()) {
                     return false;
                 }
@@ -193,7 +180,10 @@ impl Component for FilterFailuresPanel {
                 if !self.in_flight.insert(file_name.clone()) {
                     return false;
                 }
-                let request_body = vec![FilterStatusChangeRequest::new(file_name.clone(), false)];
+                let request_body = vec![UpdateFilterStatusRequest {
+                    file_name: file_name.clone(),
+                    enabled: false,
+                }];
 
                 let link = ctx.link().clone();
                 spawn_local(async move {
@@ -321,7 +311,7 @@ impl Component for FilterFailuresPanel {
 }
 
 impl FilterFailuresPanel {
-    fn render_row(&self, ctx: &Context<Self>, failure: &FilterFailure) -> Html {
+    fn render_row(&self, ctx: &Context<Self>, failure: &FilterFailureResponse) -> Html {
         let is_in_flight = self.in_flight.contains(&failure.file_name);
         let state = |busy: bool| {
             if busy {

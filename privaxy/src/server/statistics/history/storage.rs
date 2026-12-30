@@ -1,5 +1,5 @@
 //! Compact request rows and reference-counted identifier dictionaries.
-use super::{RequestRecord, StoreResult};
+use super::{CollectedRequest, RequestRecord, StoreResult};
 use redb::{
     ReadOnlyTable, ReadTransaction, ReadableTable, Table, TableDefinition, WriteTransaction,
 };
@@ -118,7 +118,7 @@ impl<'a> Dictionaries<'a> {
         })
     }
 
-    pub(super) fn intern(&mut self, record: &RequestRecord) -> StoreResult<StoredRequest> {
+    pub(super) fn intern(&mut self, record: &CollectedRequest) -> StoreResult<StoredRequest> {
         Ok((
             record.timestamp,
             self.domains.intern(record.domain.as_deref())?,

@@ -1,6 +1,6 @@
 use crate::configuration::{StatisticsConfig, StatisticsPrivacy};
 use portable_atomic::{AtomicU64, Ordering};
-use serde::Serialize;
+pub use privaxy_types::statistics::StatisticsEvent as SerializableStatistics;
 use std::{
     collections::{BTreeMap, HashMap},
     net::IpAddr,
@@ -11,18 +11,6 @@ use uluru::LRUCache;
 pub mod history;
 
 const ENTRIES_PER_STATISTICS_TABLE: usize = 50;
-
-#[derive(Debug, Serialize)]
-pub struct SerializableStatistics {
-    pub proxied_requests: u64,
-    pub blocked_requests: u64,
-    pub modified_responses: u64,
-    #[serde(with = "tuple_vec_map")]
-    pub top_blocked_paths: Vec<(String, u64)>,
-    #[serde(with = "tuple_vec_map")]
-    pub top_clients: Vec<(String, u64)>,
-    pub client_names: BTreeMap<String, String>,
-}
 
 #[derive(Debug, Clone)]
 pub struct Statistics {

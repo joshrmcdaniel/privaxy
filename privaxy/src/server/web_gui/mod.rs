@@ -8,7 +8,7 @@ use crate::proxy::tls_failures::TlsFailureStore;
 use crate::proxy::userscripts::{PrivateNetworkAccess, UserScriptStore};
 use crate::statistics::Statistics;
 use include_dir::{include_dir, Dir};
-use serde::Serialize;
+use privaxy_types::ApiError;
 use std::sync::Arc;
 use tokio::sync::Notify;
 use tokio::sync::{broadcast, mpsc::Sender};
@@ -37,10 +37,6 @@ mod version;
 
 pub const WEBAPP_FRONTEND_DIR: Dir<'_> = include_dir!("web_frontend/dist");
 
-#[derive(Debug, Serialize)]
-pub(crate) struct ApiError {
-    error: String,
-}
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn get_frontend(
     events_sender: broadcast::Sender<crate::RequestEvent>,

@@ -1,7 +1,7 @@
 use crate::button::{ButtonColor, ButtonState, PrivaxyButton};
-use crate::filters::{AddFilterRequest, Filter, FilterConfiguration, FilterGroup};
 use crate::{api, failure_banner};
 use gloo_net::http::Request;
+use privaxy_types::filters::{FilterGroup, FilterRequest, FilterResponse};
 use url::Url;
 use wasm_bindgen_futures::spawn_local;
 use web_sys::HtmlInputElement;
@@ -16,7 +16,7 @@ pub enum SearchFilterMessage {
     RemoveFilter(filterlists_api::Filter),
     LoadFilters,
     FiltersLoaded(Vec<filterlists_api::Filter>),
-    Added(Filter),
+    Added(FilterResponse),
     Removed(String),
     OperationFailed(String),
     AcknowledgeError,
@@ -40,7 +40,7 @@ pub struct SearchFilterList {
     tags: Vec<filterlists_api::FilterTag>,
     current_page: usize,
     results_per_page: usize,
-    active_filters: FilterConfiguration,
+    active_filters: Vec<FilterResponse>,
     error_message: Option<String>,
 }
 
@@ -48,7 +48,7 @@ const FILTER_TAG_GROUPS: [&str; 4] = ["ads", "privacy", "malware", "social"];
 
 #[derive(Properties, PartialEq)]
 pub struct Props {
-    pub filter_configuration: FilterConfiguration,
+    pub filter_configuration: Vec<FilterResponse>,
     pub on_changed: Callback<()>,
     pub disabled: bool,
 }
@@ -119,11 +119,17 @@ impl Component for SearchFilterList {
                         ));
                         return;
                     };
-                    let request = AddFilterRequest::new(filter.name.clone(), group, url.clone());
+                    let request = FilterRequest::new(filter.name.clone(), group, url.clone());
                     match api::send_json(Request::post("/api/filters"), &request).await {
                         Ok(()) => {
-                            let mut added = Filter::new(filter.name.clone(), group, String::new());
-                            added.url = url.to_string();
+                            let added = FilterResponse {
+                                enabled: true,
+                                title: filter.name.clone(),
+                                group,
+                                file_name: String::new(),
+                                url: url.to_string(),
+                                is_default: false,
+                            };
                             link.send_message(SearchFilterMessage::Added(added));
                         }
                         Err(error) => {
@@ -151,7 +157,7 @@ impl Component for SearchFilterList {
                 let link = self.link.clone();
                 spawn_local(async move {
                     let request =
-                        AddFilterRequest::new(filter.name.clone(), FilterGroup::Regional, url);
+                        FilterRequest::new(filter.name.clone(), FilterGroup::Regional, url);
                     match api::send_json(Request::delete("/api/filters"), &request).await {
                         Ok(()) => {
                             link.send_message(SearchFilterMessage::Removed(filter.name.clone()))

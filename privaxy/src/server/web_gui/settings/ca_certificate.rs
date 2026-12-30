@@ -5,6 +5,7 @@ use crate::web_gui::with_configuration_save_lock;
 use crate::web_gui::with_configuration_updater_sender;
 use crate::web_gui::with_notify_reload;
 use crate::web_gui::ApiError;
+use privaxy_types::settings::CaRequest;
 use std::convert::Infallible;
 use std::sync::Arc;
 use tokio::sync::mpsc::Sender;
@@ -41,8 +42,8 @@ async fn get_ca_certificates() -> Result<Box<dyn warp::Reply>, Infallible> {
     ))
 }
 
-async fn validate_ca_certificates(body: Ca) -> Result<Box<dyn warp::Reply>, Infallible> {
-    match body.validate().await {
+async fn validate_ca_certificates(body: CaRequest) -> Result<Box<dyn warp::Reply>, Infallible> {
+    match Ca::from(body).validate().await {
         Ok(_) => Ok(Box::new(
             Response::builder()
                 .status(http::StatusCode::NO_CONTENT)
@@ -65,7 +66,7 @@ async fn validate_ca_certificates(body: Ca) -> Result<Box<dyn warp::Reply>, Infa
 }
 
 async fn put_ca_certificates(
-    ca_cert_struct: Ca,
+    ca_cert_struct: CaRequest,
     configuration_updater_sender: Sender<Configuration>,
     configuration_save_lock: Arc<tokio::sync::Mutex<()>>,
     _notify_reload: Arc<Notify>,
@@ -80,7 +81,10 @@ async fn put_ca_certificates(
         }
     };
 
-    if let Err(err) = configuration.set_ca_settings(&ca_cert_struct).await {
+    if let Err(err) = configuration
+        .set_ca_settings(&Ca::from(ca_cert_struct))
+        .await
+    {
         log::error!("Failed to set CA certificate: {err}");
         return Ok(Box::new(get_error_response(err)));
     }

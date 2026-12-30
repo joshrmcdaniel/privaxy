@@ -1,9 +1,9 @@
 use crate::blocking_enabled::BlockingEnabled;
 use crate::live_stream;
-use crate::{api, history::HistoryPage, statistics_settings::StatisticsSettings};
+use crate::{api, history::HistoryPage};
 use futures::future::{AbortHandle, Abortable};
 use num_format::{Locale, ToFormattedString};
-use serde::Deserialize;
+use privaxy_types::statistics::{StatisticsEvent, StatisticsPrivacy, StatisticsSettingsResponse};
 use std::collections::BTreeMap;
 use wasm_bindgen_futures::spawn_local;
 use yew::prelude::*;
@@ -18,13 +18,14 @@ pub fn dashboard() -> Html {
             let (handle, registration) = AbortHandle::new_pair();
             spawn_local(async move {
                 if let Ok(result) = Abortable::new(
-                    api::get_json::<StatisticsSettings>("/api/settings/statistics"),
+                    api::get_json::<StatisticsSettingsResponse>("/api/settings/statistics"),
                     registration,
                 )
                 .await
                 {
                     detailed.set(Some(result.map(|settings| {
-                        settings.config.enabled && settings.config.privacy != "anonymous"
+                        settings.config.enabled
+                            && settings.config.privacy != StatisticsPrivacy::Anonymous
                     })));
                 }
             });
@@ -83,26 +84,13 @@ pub fn dashboard_header(props: &DashboardHeaderProps) -> Html {
     }
 }
 
-#[derive(Debug, Deserialize, PartialEq, Eq)]
-pub struct Statistics {
-    proxied_requests: Option<u64>,
-    blocked_requests: Option<u64>,
-    modified_responses: Option<u64>,
-    #[serde(with = "tuple_vec_map")]
-    top_blocked_paths: Vec<(String, u64)>,
-    #[serde(with = "tuple_vec_map")]
-    top_clients: Vec<(String, u64)>,
-    #[serde(default)]
-    client_names: BTreeMap<String, String>,
-}
-
 pub enum Message {
-    Received(Statistics),
+    Received(StatisticsEvent),
     Connection(bool),
 }
 
 pub struct LiveDashboard {
-    message: Statistics,
+    message: Option<StatisticsEvent>,
     connected: bool,
     ws_abort_handle: AbortHandle,
 }
@@ -121,22 +109,15 @@ impl Component for LiveDashboard {
         Self {
             ws_abort_handle: abort_handle,
             connected: false,
-            message: Statistics {
-                proxied_requests: None,
-                blocked_requests: None,
-                modified_responses: None,
-                top_blocked_paths: Vec::new(),
-                top_clients: Vec::new(),
-                client_names: BTreeMap::new(),
-            },
+            message: None,
         }
     }
 
     fn update(&mut self, _ctx: &Context<Self>, msg: Self::Message) -> bool {
         match msg {
             Message::Received(message) => {
-                let changed = self.message != message;
-                self.message = message;
+                let changed = self.message.as_ref() != Some(&message);
+                self.message = Some(message);
                 changed
             }
             Message::Connection(connected) => {
@@ -172,6 +153,7 @@ impl Component for LiveDashboard {
                  }
         }
 
+        let message = self.message.as_ref();
         html! {
             <>
                 <DashboardHeader connected={self.connected} />
@@ -188,7 +170,7 @@ impl Component for LiveDashboard {
                         </dt>
                         <dd class="mt-1 flex justify-between items-baseline md:block lg:flex">
                             <div class="flex items-baseline text-2xl font-semibold text-blue-600">
-                                { some_or_loading(self.message.proxied_requests) }
+                                { some_or_loading(message.map(|m| m.proxied_requests)) }
                             </div>
                         </dd>
                     </div>
@@ -199,7 +181,7 @@ impl Component for LiveDashboard {
                         </dt>
                         <dd class="mt-1 flex justify-between items-baseline md:block lg:flex">
                             <div class="flex items-baseline text-2xl font-semibold text-blue-600">
-                                { some_or_loading(self.message.blocked_requests) }
+                                { some_or_loading(message.map(|m| m.blocked_requests)) }
                             </div>
                         </dd>
                     </div>
@@ -210,7 +192,7 @@ impl Component for LiveDashboard {
                         </dt>
                         <dd class="mt-1 flex justify-between items-baseline md:block lg:flex">
                             <div class="flex items-baseline text-2xl font-semibold text-blue-600">
-                                { some_or_loading(self.message.modified_responses) }
+                                { some_or_loading(message.map(|m| m.modified_responses)) }
                             </div>
                         </dd>
                     </div>
@@ -222,8 +204,10 @@ impl Component for LiveDashboard {
                         </div>
                         <div class="px-4 py-5 sm:p-6">
                             <ol role="list" class="divide-y divide-gray-200">
-                                { for self.message.top_blocked_paths.iter().map(|(path,
-                                count)|render_list_element(path, *count, None)) }
+                                if let Some(message) = message {
+                                    { for message.top_blocked_paths.iter().map(|(path, count)|
+                                        render_list_element(path, *count, None)) }
+                                }
                             </ol>
 
                         </div>
@@ -234,8 +218,10 @@ impl Component for LiveDashboard {
                         </div>
                         <div class="px-4 py-5 sm:p-6">
                             <ol role="list" class="divide-y divide-gray-200">
-                                { for self.message.top_clients.iter().map(|(client,
-                                count)|render_list_element(client, *count, Some(&self.message.client_names))) }
+                                if let Some(message) = message {
+                                    { for message.top_clients.iter().map(|(client, count)|
+                                        render_list_element(client, *count, Some(&message.client_names))) }
+                                }
                             </ol>
                         </div>
                     </div>

@@ -1,66 +1,27 @@
 use crate::button::{get_css, ButtonColor};
 use crate::dashboard::DashboardHeader;
-use crate::{live_stream, statistics_settings::HistoryStatus};
+use crate::live_stream;
 use futures::future::AbortHandle;
 use num_format::{Locale, ToFormattedString};
-use serde::Deserialize;
+use privaxy_types::statistics::{HistoryEvent, HistoryQuery, HistoryResponse};
 use std::collections::BTreeMap;
 use web_sys::HtmlSelectElement;
 use yew::prelude::*;
 
-#[derive(Clone, Debug, Default, Deserialize)]
-pub struct Counts {
-    proxied_requests: u64,
-    blocked_requests: u64,
-    modified_responses: u64,
-}
-
-#[derive(Clone, Debug, Deserialize)]
-struct Record {
-    id: u64,
-    timestamp: u64,
-    domain: Option<String>,
-    #[serde(default)]
-    endpoint: Option<String>,
-    client: Option<String>,
-    blocked: bool,
-}
-
-#[derive(Clone, Debug, Deserialize)]
-pub struct Snapshot {
-    status: HistoryStatus,
-    totals: Counts,
-    hourly: Vec<(u64, Counts)>,
-    top_domains: Vec<(String, u64)>,
-    top_blocked_domains: Vec<(String, u64)>,
-    top_clients: Vec<(String, u64)>,
-    #[serde(default)]
-    client_names: BTreeMap<String, String>,
-    requests: Vec<Record>,
-    next_before: Option<u64>,
-}
-
-#[derive(Deserialize)]
-#[serde(tag = "type", rename_all = "snake_case")]
-enum HistoryUpdate {
-    Snapshot { snapshot: Box<Snapshot> },
-    Error { error: String },
-}
-
 pub enum Message {
     Load,
-    Loaded(u64, Result<Box<Snapshot>, String>),
+    Loaded(u64, Result<Box<HistoryResponse>, String>),
     Connection(u64, bool),
     Hours(String),
-    Filter(String),
+    Filter(Option<bool>),
     Older,
     Newest,
 }
 
 pub struct HistoryPage {
-    snapshot: Option<Box<Snapshot>>,
+    snapshot: Option<Box<HistoryResponse>>,
     hours: u16,
-    filter: String,
+    filter: Option<bool>,
     before: Option<u64>,
     loading: bool,
     error: Option<String>,
@@ -77,7 +38,7 @@ impl Component for HistoryPage {
         Self {
             snapshot: None,
             hours: 24,
-            filter: String::new(),
+            filter: None,
             before: None,
             loading: false,
             error: None,
@@ -148,7 +109,12 @@ impl Component for HistoryPage {
             Message::Hours(e.target_unchecked_into::<HtmlSelectElement>().value())
         });
         let on_filter = ctx.link().callback(|e: Event| {
-            Message::Filter(e.target_unchecked_into::<HtmlSelectElement>().value())
+            Message::Filter(
+                e.target_unchecked_into::<HtmlSelectElement>()
+                    .value()
+                    .parse()
+                    .ok(),
+            )
         });
         html! { <>
             <DashboardHeader connected={self.connected} />
@@ -188,9 +154,9 @@ impl Component for HistoryPage {
                         <div class="flex flex-wrap justify-between items-center gap-3 mb-4">
                             <h2 class="text-lg font-medium">{"Request history"}</h2>
                             <select aria-label="Request history filter" class="rounded-md border-gray-300 text-sm" onchange={on_filter}>
-                                <option value="" selected={self.filter.is_empty()}>{"All requests"}</option>
-                                <option value="true" selected={self.filter == "true"}>{"Blocked only"}</option>
-                                <option value="false" selected={self.filter == "false"}>{"Proxied only"}</option>
+                                <option value="" selected={self.filter.is_none()}>{"All requests"}</option>
+                                <option value="true" selected={self.filter == Some(true)}>{"Blocked only"}</option>
+                                <option value="false" selected={self.filter == Some(false)}>{"Proxied only"}</option>
                             </select>
                         </div>
                         if self.before.is_some() {
@@ -234,21 +200,25 @@ impl HistoryPage {
         self.error = None;
         self.generation += 1;
         let generation = self.generation;
-        let mut url = format!("/api/history/live?hours={}&limit=50", self.hours);
-        if let Some(before) = self.before {
-            url.push_str(&format!("&before={before}"));
-        }
-        if !self.filter.is_empty() {
-            url.push_str(&format!("&blocked={}", self.filter));
-        }
+        let query = HistoryQuery {
+            hours: Some(self.hours),
+            before: self.before,
+            blocked: self.filter,
+            limit: Some(50),
+        };
+        let Ok(params) = serde_urlencoded::to_string(query) else {
+            self.loading = false;
+            self.error = Some("Could not encode the history query".into());
+            return;
+        };
         self.stream = Some(live_stream::subscribe(
-            url,
+            format!("/api/history/live?{params}"),
             ctx.link().callback(move |update| {
                 Message::Loaded(
                     generation,
                     match update {
-                        HistoryUpdate::Snapshot { snapshot } => Ok(snapshot),
-                        HistoryUpdate::Error { error } => Err(error),
+                        HistoryEvent::Snapshot { snapshot } => Ok(snapshot),
+                        HistoryEvent::Error { error } => Err(error),
                     },
                 )
             }),
@@ -257,7 +227,7 @@ impl HistoryPage {
         ));
     }
 
-    fn chart(&self, snapshot: &Snapshot) -> Html {
+    fn chart(&self, snapshot: &HistoryResponse) -> Html {
         let bucket_ms = if self.hours <= 24 {
             3_600_000
         } else {

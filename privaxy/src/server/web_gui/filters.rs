@@ -2,72 +2,23 @@ use super::get_error_response;
 use crate::blocker::AdblockRequester;
 use crate::configuration::{
     calc_filter_filename, Configuration, ConfigurationError, DefaultFilters, Filter,
-    FilterFailureEntry, FilterFailureStore, FilterGroup,
+    FilterFailureStore,
 };
 use crate::web_gui::ApiError;
-use serde::{Deserialize, Serialize};
-use serde_with::{serde_as, DisplayFromStr};
+use privaxy_types::filters::{
+    FilterFailureResponse, FilterRequest, FilterResponse, FilterStatusResponse,
+    UpdateFilterRequest, UpdateFilterStatusRequest,
+};
 
 use std::{convert::Infallible, sync::Arc};
 use tokio::sync::mpsc::Sender;
-use url::Url;
 use warp::http::Response;
 use warp::Filter as RouteFilter;
 
 use warp::filters::BoxedFilter;
-#[derive(Debug, Deserialize)]
-pub struct FilterStatusChangeRequest {
-    enabled: bool,
-    file_name: String,
-}
-
-#[serde_as]
-#[derive(Debug, Clone, Deserialize, PartialEq, Eq)]
-pub struct FilterRequest {
-    pub enabled: bool,
-    pub title: String,
-    pub group: FilterGroup,
-    #[serde_as(as = "DisplayFromStr")]
-    pub url: Url,
-}
-
-/// A configuration filter as served to the web UI, annotated with whether it
-/// is one of the built-in lists shipped with the package (those can only be
-/// enabled/disabled, never edited or removed).
-#[derive(Debug, Serialize)]
-struct FilterResponse {
-    enabled: bool,
-    title: String,
-    group: FilterGroup,
-    file_name: String,
-    url: String,
-    is_default: bool,
-}
-
-/// A filter failure as served to the web UI; `is_default` tells the frontend
-/// to offer disabling instead of editing/removing.
-#[derive(Debug, Serialize)]
-struct FilterFailureResponse {
-    #[serde(flatten)]
-    entry: FilterFailureEntry,
-    is_default: bool,
-}
-
-#[serde_as]
-#[derive(Debug, Clone, Deserialize, PartialEq, Eq)]
-pub struct UpdateFilterRequest {
-    /// File name of the configuration entry being edited; the stable
-    /// identifier, since the URL (and therefore the derived file name) may be
-    /// exactly what the edit changes.
-    pub old_file_name: String,
-    pub title: String,
-    pub group: FilterGroup,
-    #[serde_as(as = "DisplayFromStr")]
-    pub url: Url,
-}
 
 async fn change_filter_status(
-    filter_status_change_request: Vec<FilterStatusChangeRequest>,
+    filter_status_change_request: Vec<UpdateFilterStatusRequest>,
     configuration_updater_sender: Sender<Configuration>,
     configuration_save_lock: Arc<tokio::sync::Mutex<()>>,
 ) -> Result<impl warp::Reply, Infallible> {
@@ -392,12 +343,18 @@ async fn get_filter_failures(
     filter_failure_store: FilterFailureStore,
 ) -> Result<impl warp::Reply, Infallible> {
     let default_file_names = DefaultFilters::new().file_names();
-    let failures: Vec<FilterFailureResponse> = filter_failure_store
+    let failures: Vec<_> = filter_failure_store
         .entries()
         .into_iter()
         .map(|entry| FilterFailureResponse {
             is_default: default_file_names.contains(&entry.file_name),
-            entry,
+            file_name: entry.file_name,
+            title: entry.title,
+            url: entry.url,
+            group: entry.group,
+            last_error: entry.last_error,
+            last_seen: entry.last_seen,
+            count: entry.count,
         })
         .collect();
     Ok(warp::reply::json(&failures))
@@ -466,12 +423,6 @@ async fn refresh_filters(
     }
 }
 
-#[derive(Serialize)]
-struct FilterStatus {
-    response_rule_limit: usize,
-    disabled_response_modifiers: Vec<&'static str>,
-}
-
 pub(super) fn create_routes(
     configuration_updater_sender: Sender<Configuration>,
     configuration_save_lock: Arc<tokio::sync::Mutex<()>>,
@@ -484,9 +435,13 @@ pub(super) fn create_routes(
         .and(warp::path::end())
         .and(warp::get())
         .map(move || {
-            let status = FilterStatus {
+            let status = FilterStatusResponse {
                 response_rule_limit: adblock::filters::response::MAX_RESPONSE_RULES,
-                disabled_response_modifiers: blocker.disabled_response_modifiers(),
+                disabled_response_modifiers: blocker
+                    .disabled_response_modifiers()
+                    .into_iter()
+                    .map(str::to_owned)
+                    .collect(),
             };
             warp::reply::with_header(
                 warp::reply::json(&status),

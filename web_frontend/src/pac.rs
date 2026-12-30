@@ -1,26 +1,13 @@
 use crate::save_button;
 use crate::{api, failure_banner, success_banner, ApiError};
 use gloo_net::http::Request;
-use serde::{Deserialize, Serialize};
+use privaxy_types::settings::PacSettings;
 use std::collections::BTreeMap;
 use wasm_bindgen_futures::spawn_local;
 use web_sys::{HtmlInputElement, HtmlTextAreaElement};
 use yew::{html, Component, Context, Html, InputEvent, TargetCast};
 
 const PAC_RESOURCE_URL: &str = "/api/settings/pac";
-
-#[derive(Debug, Clone, Default, Deserialize, Serialize, PartialEq, Eq)]
-pub struct PacSettings {
-    pub pac_enabled: bool,
-    #[serde(default)]
-    pub pac_proxy_host: Option<String>,
-    #[serde(default)]
-    pub pac_direct_ips: Vec<String>,
-    #[serde(default)]
-    pub pac_direct_cidrs: BTreeMap<String, String>,
-    #[serde(default)]
-    pub pac_direct_fqdns: Vec<String>,
-}
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct PacFormState {

@@ -23,7 +23,6 @@ use std::sync::{Arc, Mutex, RwLock};
 
 use chrono::{DateTime, Utc};
 use log::{LevelFilter, Log, Metadata, Record};
-use serde::{Deserialize, Serialize};
 use tokio::sync::broadcast;
 use wildmatch::WildMatch;
 
@@ -44,42 +43,9 @@ const CHANNEL_CAPACITY: usize = 512;
 /// say otherwise. Keeps third-party crates quiet so the stream stays readable.
 const DEPENDENCY_DEFAULT_LEVEL: LevelFilter = LevelFilter::Warn;
 
-/// A configurable log verbosity, persisted in the configuration and selectable
-/// from the web UI. Mirrors `log::LevelFilter` but owns its serialized form.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, Serialize)]
-#[serde(rename_all = "lowercase")]
-#[derive(Default)]
-pub enum LogLevel {
-    Off,
-    Error,
-    Warn,
-    #[default]
-    Info,
-    Debug,
-    Trace,
-}
+pub use privaxy_types::settings::LogLevel;
 
-impl LogLevel {
-    pub fn to_level_filter(self) -> LevelFilter {
-        match self {
-            Self::Off => LevelFilter::Off,
-            Self::Error => LevelFilter::Error,
-            Self::Warn => LevelFilter::Warn,
-            Self::Info => LevelFilter::Info,
-            Self::Debug => LevelFilter::Debug,
-            Self::Trace => LevelFilter::Trace,
-        }
-    }
-}
-
-/// A single formatted log record, serialized to WebSocket clients.
-#[derive(Debug, Clone, Serialize)]
-pub struct LogEntry {
-    pub now: DateTime<Utc>,
-    pub level: String,
-    pub target: String,
-    pub message: String,
-}
+pub type LogEntry = privaxy_types::LogEvent<DateTime<Utc>>;
 
 #[derive(Default)]
 struct LogExclusions {

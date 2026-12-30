@@ -14,101 +14,20 @@
 use super::{get_error_response, get_unprocessable_response};
 use crate::configuration::{
     calc_local_userscript_filename, calc_userscript_filename, fetch_userscript, Configuration,
-    ConfigurationError, RefreshOutcome, UserScript, UserScriptMetadata, UserScriptRefresh,
-    UserScriptUpdate,
+    ConfigurationError, UserScript, UserScriptMetadata, UserScriptUpdate,
 };
 use crate::proxy::gm::storage::GmStorageStore;
 use crate::proxy::userscripts::{reload_userscripts, PrivateNetworkAccess, UserScriptStore};
-use serde::{Deserialize, Serialize};
+use privaxy_types::userscripts::{
+    AddUserScriptRequest, DeleteUserScriptRequest, RefreshOutcome, RefreshUserScriptRequest,
+    RefreshUserScriptResponse, UpdateUserScriptEngineRequest, UpdateUserScriptRequest,
+    UpdateUserScriptStatusRequest, UserScriptResponse, UserScriptsResponse,
+};
 use std::{convert::Infallible, sync::Arc};
 use url::Url;
 use warp::filters::BoxedFilter;
 use warp::http::Response;
 use warp::Filter;
-
-/// The userscript section as served to the web UI: the master switch plus every
-/// installed script.
-#[derive(Debug, Serialize)]
-struct UserScriptsResponse {
-    enabled: bool,
-    allow_private_network_requests: bool,
-    scripts: Vec<UserScriptResponse>,
-}
-
-/// An installed script, annotated with what its metadata block declares so the
-/// UI can show where it runs without parsing JavaScript itself.
-#[derive(Debug, Serialize)]
-struct UserScriptResponse {
-    enabled: bool,
-    title: String,
-    file_name: String,
-    url: Option<String>,
-    version: Option<String>,
-    description: Option<String>,
-    run_at: Option<String>,
-    matches: Vec<String>,
-    grants: Vec<String>,
-    no_frames: bool,
-    /// Set when the stored body could not be read or no longer parses. Such a
-    /// script is skipped at injection time, so the UI must be able to say so.
-    error: Option<String>,
-    /// Non-fatal compile problems, e.g. a `@require` library that could not be
-    /// fetched. The script still runs, degraded.
-    warnings: Vec<String>,
-}
-
-#[derive(Debug, Deserialize)]
-pub struct UserScriptStatusChangeRequest {
-    file_name: String,
-    enabled: bool,
-}
-
-/// `PUT /api/userscripts/enabled` — the engine-level switches. Both fields are
-/// optional so a client may change one without knowing the other's value.
-#[derive(Debug, Deserialize)]
-pub struct EngineSettingsRequest {
-    #[serde(default)]
-    enabled: Option<bool>,
-    #[serde(default)]
-    allow_private_network_requests: Option<bool>,
-}
-
-/// Install a script, either from pasted source or by fetching a URL.
-#[derive(Debug, Deserialize)]
-pub struct AddUserScriptRequest {
-    /// Script source, pasted directly into the UI.
-    #[serde(default)]
-    body: Option<String>,
-    /// URL to fetch the script from, for installing from e.g. Greasyfork.
-    #[serde(default)]
-    url: Option<String>,
-    #[serde(default = "enabled_by_default")]
-    enabled: bool,
-}
-
-fn enabled_by_default() -> bool {
-    true
-}
-
-#[derive(Debug, Deserialize)]
-pub struct UpdateUserScriptRequest {
-    file_name: String,
-    body: String,
-}
-
-#[derive(Debug, Deserialize)]
-pub struct DeleteUserScriptRequest {
-    file_name: String,
-}
-
-/// `POST /api/userscripts/update` — refresh from upstream on demand rather than
-/// waiting out the 24h timer.
-#[derive(Debug, Deserialize)]
-pub struct RefreshRequest {
-    /// One script, or every URL-installed script when absent.
-    #[serde(default)]
-    file_name: Option<String>,
-}
 
 /// Turn a stored script plus its on-disk body into the UI representation,
 /// reporting rather than hiding a body that cannot be read or parsed.
@@ -245,7 +164,7 @@ fn userscript_error_response(err: ConfigurationError) -> Response<String> {
 }
 
 async fn set_engine_settings(
-    request: EngineSettingsRequest,
+    request: UpdateUserScriptEngineRequest,
     http_client: reqwest::Client,
     configuration_save_lock: Arc<tokio::sync::Mutex<()>>,
     user_script_store: UserScriptStore,
@@ -284,7 +203,7 @@ async fn set_engine_settings(
 }
 
 async fn change_userscript_status(
-    requests: Vec<UserScriptStatusChangeRequest>,
+    requests: Vec<UpdateUserScriptStatusRequest>,
     http_client: reqwest::Client,
     configuration_save_lock: Arc<tokio::sync::Mutex<()>>,
     user_script_store: UserScriptStore,
@@ -391,7 +310,7 @@ async fn add_userscript(
 /// lock, so a `@name` or `@version` that changed upstream is persisted rather
 /// than being recomputed on every read.
 async fn refresh_userscripts(
-    request: RefreshRequest,
+    request: RefreshUserScriptRequest,
     http_client: reqwest::Client,
     configuration_save_lock: Arc<tokio::sync::Mutex<()>>,
     user_script_store: UserScriptStore,
@@ -429,7 +348,7 @@ async fn refresh_userscripts(
                 },
             };
 
-            vec![UserScriptRefresh {
+            vec![RefreshUserScriptResponse {
                 file_name: script.file_name.clone(),
                 title: script.title.clone(),
                 outcome,

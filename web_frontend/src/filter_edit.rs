@@ -5,27 +5,15 @@
 //! refuses to edit or remove those.
 
 use crate::button::{ButtonColor, ButtonState, PrivaxyButton};
-use crate::filters::{AddFilterRequest, FilterGroup};
 use crate::{failure_banner, ApiError};
 use gloo_net::http::Request;
-use serde::Serialize;
-use serde_with::{serde_as, DisplayFromStr};
+use privaxy_types::filters::{FilterGroup, FilterRequest, UpdateFilterRequest};
 use url::Url;
 use wasm_bindgen_futures::spawn_local;
 use web_sys::{HtmlInputElement, HtmlSelectElement};
 use yew::prelude::*;
 
 const FILTERS_RESOURCE_URL: &str = "/api/filters";
-
-#[serde_as]
-#[derive(Debug, Clone, Serialize)]
-struct UpdateFilterRequest {
-    old_file_name: String,
-    title: String,
-    group: FilterGroup,
-    #[serde_as(as = "DisplayFromStr")]
-    url: Url,
-}
 
 #[derive(Properties, PartialEq)]
 pub struct Props {
@@ -158,7 +146,7 @@ impl Component for FilterEditModal {
                     }
                 };
                 let request_body =
-                    AddFilterRequest::new(ctx.props().title.clone(), ctx.props().group, url);
+                    FilterRequest::new(ctx.props().title.clone(), ctx.props().group, url);
                 self.busy = true;
                 self.error = None;
 

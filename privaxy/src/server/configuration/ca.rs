@@ -1,6 +1,7 @@
 use openssl::pkey::PKey;
 use openssl::pkey::Private;
 use openssl::x509::X509;
+use privaxy_types::settings::CaRequest;
 use serde::{Deserialize, Serialize};
 use std::path::PathBuf;
 use thiserror::Error;
@@ -16,6 +17,17 @@ pub struct Ca {
     pub(super) ca_certificate_path: Option<String>,
     #[serde(default)]
     pub(super) ca_private_key_path: Option<String>,
+}
+
+impl From<CaRequest> for Ca {
+    fn from(value: CaRequest) -> Self {
+        Self {
+            ca_certificate: value.ca_certificate,
+            ca_private_key: value.ca_private_key,
+            ca_certificate_path: value.ca_certificate_path,
+            ca_private_key_path: value.ca_private_key_path,
+        }
+    }
 }
 
 #[derive(Error, Debug)]

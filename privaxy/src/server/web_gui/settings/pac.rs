@@ -3,8 +3,7 @@ use crate::configuration::Configuration;
 use crate::web_gui::with_configuration_save_lock;
 use crate::web_gui::with_configuration_updater_sender;
 use crate::web_gui::with_notify_reload;
-use serde::{Deserialize, Serialize};
-use std::collections::BTreeMap;
+use privaxy_types::settings::PacSettings;
 use std::convert::Infallible;
 use std::sync::Arc;
 use tokio::sync::mpsc::Sender;
@@ -12,19 +11,6 @@ use tokio::sync::Notify;
 use warp::filters::BoxedFilter;
 use warp::http::Response;
 use warp::Filter as RouteFilter;
-
-#[derive(Debug, Clone, Deserialize, Serialize, PartialEq, Eq)]
-pub struct PacSettings {
-    pub pac_enabled: bool,
-    #[serde(default)]
-    pub pac_proxy_host: Option<String>,
-    #[serde(default)]
-    pub pac_direct_ips: Vec<String>,
-    #[serde(default)]
-    pub pac_direct_cidrs: BTreeMap<String, String>,
-    #[serde(default)]
-    pub pac_direct_fqdns: Vec<String>,
-}
 
 async fn get_pac_settings() -> Result<Box<dyn warp::Reply>, Infallible> {
     log::debug!("Getting PAC settings");

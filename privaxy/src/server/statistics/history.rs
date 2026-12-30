@@ -2,6 +2,10 @@
 //! Request tasks redact identifiers before trying a non-blocking channel send.
 use crate::configuration::{StatisticsConfig, StatisticsPrivacy};
 use portable_atomic::{AtomicU64, Ordering};
+pub use privaxy_types::statistics::{
+    Counts, HistoryQuery, HistoryRecord as RequestRecord, HistoryResponse as HistorySnapshot,
+    HistoryStatus,
+};
 use redb::{Database, ReadableDatabase, ReadableTable, ReadableTableMetadata, TableDefinition};
 use serde::{Deserialize, Serialize};
 use std::{
@@ -27,28 +31,20 @@ const HOUR_MS: u64 = 3_600_000;
 const DAY_MS: u64 = 24 * HOUR_MS;
 type StoreResult<T> = Result<T, Box<dyn std::error::Error + Send + Sync>>;
 
-#[derive(Debug, Clone, Default, Serialize)]
-pub struct HistoryStatus {
-    pub active: bool,
-    pub error: Option<String>,
-    pub dropped_events: u64,
-    pub stored_requests: u64,
-    pub database_bytes: u64,
-}
-
+/// Used for queued requests and legacy JSON rows before interning identifiers.
 #[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct RequestRecord {
-    pub id: u64,
-    pub timestamp: u64,
-    pub domain: Option<String>,
-    /// Path without its first slash; absent in older saved records.
+struct CollectedRequest {
+    id: u64,
+    timestamp: u64,
+    domain: Option<String>,
+    /// Older saved records may omit the path.
     #[serde(default)]
-    pub endpoint: Option<String>,
-    pub client: Option<String>,
-    pub blocked: bool,
+    endpoint: Option<String>,
+    client: Option<String>,
+    blocked: bool,
 }
 
-impl RequestRecord {
+impl CollectedRequest {
     fn migrate_endpoint(&mut self) -> bool {
         let Some(endpoint) = &mut self.endpoint else {
             return false;
@@ -72,47 +68,6 @@ impl RequestRecord {
     }
 }
 
-#[derive(Debug, Clone, Copy, Default, Serialize)]
-pub struct Counts {
-    pub proxied_requests: u64,
-    pub blocked_requests: u64,
-    pub modified_responses: u64,
-}
-
-#[derive(Debug, Clone, Default, Deserialize)]
-#[serde(default, deny_unknown_fields)]
-pub struct HistoryQuery {
-    pub hours: Option<u16>,
-    pub before: Option<u64>,
-    pub blocked: Option<bool>,
-    pub limit: Option<usize>,
-}
-
-impl HistoryQuery {
-    pub fn validate(&self) -> Result<(), String> {
-        if self.hours.is_some_and(|v| v == 0 || v > 365 * 24) {
-            return Err("History window must be between 1 and 8760 hours".into());
-        }
-        if self.limit.is_some_and(|v| v == 0 || v > 200) {
-            return Err("History page size must be between 1 and 200".into());
-        }
-        Ok(())
-    }
-}
-
-#[derive(Debug, Default, Serialize)]
-pub struct HistorySnapshot {
-    pub status: HistoryStatus,
-    pub totals: Counts,
-    pub hourly: Vec<(u64, Counts)>,
-    pub top_domains: Vec<(String, u64)>,
-    pub top_blocked_domains: Vec<(String, u64)>,
-    pub top_clients: Vec<(String, u64)>,
-    pub client_names: BTreeMap<String, String>,
-    pub requests: Vec<RequestRecord>,
-    pub next_before: Option<u64>,
-}
-
 #[derive(Debug, Default)]
 struct Policy {
     config: StatisticsConfig,
@@ -123,7 +78,7 @@ struct Policy {
 }
 
 enum Event {
-    Request(RequestRecord),
+    Request(CollectedRequest),
     Modified(u64),
 }
 
@@ -237,7 +192,7 @@ impl HistoryStore {
         // Strip query strings and credentials before queueing. Endpoint paths
         // follow domain privacy; hidden values cannot be restored by changing
         // settings. Headers and bodies never enter the statistics queue.
-        let record = RequestRecord {
+        let record = CollectedRequest {
             id: 0,
             timestamp: now_ms(),
             domain: if policy.config.privacy == StatisticsPrivacy::Full {
@@ -544,7 +499,7 @@ impl Worker {
                 let legacy = tx.open_table(LEGACY_REQUESTS)?;
                 for entry in legacy.iter()? {
                     let (id, bytes) = entry?;
-                    let mut record: RequestRecord = serde_json::from_slice(bytes.value())?;
+                    let mut record: CollectedRequest = serde_json::from_slice(bytes.value())?;
                     if version == 1 {
                         record.migrate_endpoint();
                     }

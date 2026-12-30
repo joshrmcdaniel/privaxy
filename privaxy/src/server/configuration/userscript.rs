@@ -281,22 +281,9 @@ impl UserScript {
     }
 }
 
-/// What happened to one script during a refresh, for reporting to the web UI.
-#[derive(Debug, Clone, Serialize)]
-pub struct UserScriptRefresh {
-    pub file_name: String,
-    pub title: String,
-    #[serde(flatten)]
-    pub outcome: RefreshOutcome,
-}
-
-#[derive(Debug, Clone, Serialize)]
-#[serde(tag = "outcome", rename_all = "snake_case")]
-pub enum RefreshOutcome {
-    Updated { version: Option<String> },
-    AlreadyCurrent,
-    Failed { error: String },
-}
+pub use privaxy_types::userscripts::{
+    RefreshOutcome, RefreshUserScriptResponse as UserScriptRefresh,
+};
 
 /// Outcome of refreshing one script from upstream.
 #[derive(Debug, Clone, PartialEq, Eq)]
