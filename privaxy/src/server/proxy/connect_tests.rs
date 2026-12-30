@@ -163,7 +163,12 @@ impl Proxy {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
         let clients = UpstreamClients::with_test_roots(&[der(&pki().upstream.0)]);
-        let cache = CertCache::new(pki().proxy.0.clone(), pki().proxy.1.clone());
+        let cache = CertCache::new(crate::configuration::CaPair {
+            cert: pki().proxy.0.clone(),
+            key: pki().proxy.1.clone(),
+        })
+        .await
+        .unwrap();
         let disabled = BlockingDisabledStore(Arc::new(RwLock::new(false)));
         let requester = AdblockRequester::new(disabled.clone());
         let blocker = requester.clone();

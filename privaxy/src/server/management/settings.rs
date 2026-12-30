@@ -1,8 +1,6 @@
 use super::{ManagementError, PrivaxyHandle, Result};
-use crate::configuration::{Ca, DebugConfig, NetworkConfig};
-use privaxy_types::settings::{
-    CaRequest, DebugSettings, NetworkResponse, PacSettings, UpdateNetworkRequest,
-};
+use crate::configuration::{DebugConfig, NetworkConfig};
+use privaxy_types::settings::{DebugSettings, NetworkResponse, PacSettings, UpdateNetworkRequest};
 
 /// A listener reload is asynchronous. A successful save does not guarantee
 /// that the new address is already accepting connections.
@@ -158,24 +156,6 @@ impl PrivaxyHandle {
 
         // Both PAC URLs render the saved settings on demand.
         edit.save().await
-    }
-
-    pub async fn ca_certificate(&self) -> Result<Vec<u8>> {
-        self.read()
-            .await?
-            .ca
-            .get_ca_certificate()
-            .await
-            .map_err(ManagementError::Read)?
-            .to_pem()
-            .map_err(|err| ManagementError::Apply(err.to_string()))
-    }
-
-    pub async fn validate_ca(&self, request: CaRequest) -> Result<()> {
-        Ca::from(request)
-            .validate()
-            .await
-            .map_err(|err| ManagementError::Invalid(err.to_string()))
     }
 }
 

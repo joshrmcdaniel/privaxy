@@ -13,10 +13,6 @@ use crate::proxy::{
 };
 use crate::statistics::Statistics;
 use crate::RequestEvent;
-use openssl::{
-    pkey::{PKey, Private},
-    x509::X509,
-};
 use std::{
     net::{IpAddr, SocketAddr},
     sync::{Arc, RwLock},
@@ -27,6 +23,7 @@ use tokio::sync::{broadcast, mpsc, oneshot, watch, Mutex};
 
 #[derive(Debug, Clone)]
 pub struct PrivaxyServer {
+    /// Startup snapshot. Use PrivaxyHandle::ca_certificate for the live certificate.
     pub ca_certificate_pem: String,
     pub configuration_updater_sender: mpsc::Sender<Configuration>,
     pub configuration_save_lock: Arc<Mutex<()>>,
@@ -42,6 +39,7 @@ pub struct PrivaxyServer {
 
 pub(crate) struct Runtime {
     pub server: PrivaxyServer,
+    pub certificates: crate::cert::CertCache,
     pub client: reqwest::Client,
     pub blocker: AdblockRequester,
     pub private_network_access: PrivateNetworkAccess,
@@ -57,11 +55,9 @@ pub(crate) struct Runtime {
     last_good: std::sync::Mutex<Arc<Configuration>>,
 }
 
-/// Only the proxy task needs the CA key and the one-shot readiness barrier.
+/// Only the proxy task needs the one-shot readiness barrier.
 pub(crate) struct Startup {
     pub runtime: Arc<Runtime>,
-    pub ca_certificate: X509,
-    pub ca_private_key: PKey<Private>,
     pub initial_filters_ready: oneshot::Receiver<()>,
     pub proxy_reload: watch::Receiver<()>,
 }
@@ -75,17 +71,15 @@ pub(crate) async fn initialize() -> Result<Startup, String> {
         .map_err(|e| format!("Unable to read configuration: {e}"))?;
     log_handle.configure(&config.debug)?;
 
-    let ca_certificate = config
+    let ca = config
         .ca
-        .get_ca_certificate()
+        .load()
         .await
-        .map_err(|e| format!("Unable to decode CA certificate: {e}"))?;
-    let ca_private_key = config
-        .ca
-        .get_ca_private_key()
+        .map_err(|e| format!("Unable to load CA: {e}"))?;
+    let ca_certificate_pem = String::from_utf8(ca.cert.to_pem().map_err(|e| e.to_string())?)
+        .map_err(|e| e.to_string())?;
+    let certificates = crate::cert::CertCache::new(ca)
         .await
-        .map_err(|e| format!("Unable to decode CA private key: {e}"))?;
-    let ca_certificate_pem = String::from_utf8(ca_certificate.to_pem().map_err(|e| e.to_string())?)
         .map_err(|e| e.to_string())?;
 
     let statistics = Statistics::with_history(config.statistics.clone()).await;
@@ -119,6 +113,7 @@ pub(crate) async fn initialize() -> Result<Startup, String> {
     };
     let runtime = Arc::new(Runtime {
         server,
+        certificates,
         client,
         blocker,
         private_network_access,
@@ -136,8 +131,6 @@ pub(crate) async fn initialize() -> Result<Startup, String> {
     let initial_filters_ready = updater.start(&runtime, config);
     Ok(Startup {
         runtime,
-        ca_certificate,
-        ca_private_key,
         initial_filters_ready,
         proxy_reload,
     })
@@ -162,6 +155,10 @@ impl Runtime {
 
     pub async fn configuration(&self) -> Arc<Configuration> {
         let _guard = self.server.configuration_save_lock.lock().await;
+        self.configuration_locked().await
+    }
+
+    pub async fn configuration_locked(&self) -> Arc<Configuration> {
         self.read_configuration()
             .await
             .unwrap_or_else(|| self.last_good.lock().unwrap().clone())

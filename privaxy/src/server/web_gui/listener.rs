@@ -1,14 +1,12 @@
 //! Web UI and HTTP API listener, including optional TLS termination.
+use crate::cert::{CertCache, PreparedWeb};
 use crate::runtime::{bind_ip, bind_listener, Runtime};
-use crate::tls;
 use hyper_util::rt::{TokioExecutor, TokioIo};
 use hyper_util::server::conn::auto;
 use hyper_util::server::graceful::GracefulShutdown;
 use std::{net::SocketAddr, sync::Arc};
-use tokio_rustls::TlsAcceptor;
 
 pub(crate) async fn run(runtime: Arc<Runtime>) {
-    let mut previous_tls = None;
     loop {
         log::info!("Starting Privaxy frontend");
         let mut changes = runtime.reload.subscribe();
@@ -16,54 +14,42 @@ pub(crate) async fn run(runtime: Arc<Runtime>) {
             let _ = changes.changed().await;
         };
         let frontend = super::get_frontend(crate::PrivaxyHandle::new(runtime.clone()));
-        let config = runtime.configuration().await;
-        let addr = SocketAddr::new(bind_ip(&config.network), config.network.web_port);
-        let tls = if config.network.tls {
-            match tls_config(&config).await {
-                Ok(tls) => Some(tls),
-                Err(error) => {
-                    log::error!("Cannot configure web TLS: {error}");
-                    // Never downgrade to plaintext or reuse a key on a new address.
-                    match previous_tls.take() {
-                        Some((bound, tls)) if bound == addr => {
-                            log::warn!("Keeping the previous web TLS configuration");
-                            Some(tls)
-                        }
-                        _ => {
-                            reload.await;
-                            continue;
-                        }
-                    }
-                }
-            }
-        } else {
-            None
+        let Some((addr, tls)) = configure(&runtime).await else {
+            reload.await;
+            continue;
         };
-        previous_tls = tls.clone().map(|tls| (addr, tls));
         // Drain this generation before attempting to bind the same port.
         serve_frontend(frontend, addr, tls, reload).await;
         log::info!("Stopping Privaxy frontend");
     }
 }
 
-async fn tls_config(
-    config: &crate::configuration::Configuration,
-) -> Result<TlsAcceptor, Box<dyn std::error::Error + Send + Sync>> {
-    use rustls::pki_types::{CertificateDer, PrivateKeyDer};
-
-    let ca_cert = config.ca.get_ca_certificate().await?;
-    let ca_key = config.ca.get_ca_private_key().await?;
-    let cert = config
-        .network
-        .read_or_create_tls_cert(ca_cert, ca_key)
-        .await?;
-    let key = config.network.get_tls_key().await?;
-    let certs = vec![CertificateDer::from(cert.to_der()?)];
-    let key = PrivateKeyDer::try_from(key.private_key_to_der()?)?;
-    let tls = tls::server_builder()
-        .with_no_client_auth()
-        .with_single_cert(certs, key)?;
-    Ok(TlsAcceptor::from(Arc::new(tls)))
+async fn configure(runtime: &Runtime) -> Option<(SocketAddr, Option<CertCache>)> {
+    // A listener restart must not publish stale credentials after a PUT.
+    let _guard = runtime.server.configuration_save_lock.lock().await;
+    let config = runtime.configuration_locked().await;
+    let network = &config.network;
+    let addr = SocketAddr::new(bind_ip(network), network.web_port);
+    let certificates = &runtime.certificates;
+    if !network.tls {
+        certificates.set_web(None);
+        return Some((addr, None));
+    }
+    let result = async {
+        let tls = PreparedWeb::prepare(network.into(), &certificates.ca(), None).await?;
+        Ok::<_, Box<dyn std::error::Error + Send + Sync>>(tls.publish().await?)
+    }
+    .await;
+    match result {
+        Ok(web) => certificates.set_web(Some(web)),
+        Err(error) => {
+            log::error!("Cannot configure web TLS: {error}");
+            // Never downgrade to plaintext or reuse credentials on a new address.
+            certificates.web(addr)?;
+            log::warn!("Keeping the previous web TLS configuration");
+        }
+    }
+    Some((addr, Some(certificates.clone())))
 }
 
 /// Serve the warp frontend filter, optionally over TLS. warp 0.4 dropped both
@@ -80,7 +66,7 @@ async fn tls_config(
 async fn serve_frontend<F, S>(
     frontend: F,
     addr: SocketAddr,
-    tls_acceptor: Option<TlsAcceptor>,
+    certificates: Option<CertCache>,
     shutdown: S,
 ) where
     F: warp::Filter + Clone + Send + Sync + 'static,
@@ -92,7 +78,7 @@ async fn serve_frontend<F, S>(
     let Some(listener) = bind_listener("web GUI", addr, &mut shutdown).await else {
         return;
     };
-    let scheme = if tls_acceptor.is_some() {
+    let scheme = if certificates.is_some() {
         "https"
     } else {
         "http"
@@ -113,7 +99,13 @@ async fn serve_frontend<F, S>(
                         continue;
                     }
                 };
-                let tls_acceptor = tls_acceptor.clone();
+                let tls_acceptor = match &certificates {
+                    Some(active) => match active.web(addr) {
+                        Some(tls) => Some(tls),
+                        None => continue,
+                    },
+                    None => None,
+                };
                 let hyper_service =
                     hyper_util::service::TowerToHyperService::new(warp_service.clone());
                 let watcher = graceful.watcher();

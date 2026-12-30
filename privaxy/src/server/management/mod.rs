@@ -8,6 +8,7 @@ use std::sync::Arc;
 use tokio::sync::MutexGuard;
 
 mod account;
+mod ca;
 mod catalog;
 mod filters;
 mod pac;

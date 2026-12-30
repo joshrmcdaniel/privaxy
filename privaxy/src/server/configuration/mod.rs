@@ -216,31 +216,13 @@ impl Configuration {
     }
 
     pub async fn save(&self) -> ConfigurationResult<()> {
-        let directory = get_base_directory()?;
-        let configuration_file_path = directory.join(CONFIGURATION_FILE_NAME);
-
-        let configuration_serialized = toml::to_string_pretty(&self)?;
-
-        // Write to a temporary file in the same directory, then atomically
-        // rename it over the target. This guarantees the live config is never
-        // observed in a half-written state: readers see either the old file or
-        // the fully-written new one, even if the process crashes mid-write.
-        let temp_file_path = directory.join(format!(
-            "{CONFIGURATION_FILE_NAME}.{}.tmp",
-            generate_random_hex(8)
-        ));
-
-        if let Err(err) = fs::write(&temp_file_path, configuration_serialized).await {
-            let _ = fs::remove_file(&temp_file_path).await;
-            return Err(ConfigurationError::FileSystemError(err));
-        }
-
-        if let Err(err) = fs::rename(&temp_file_path, &configuration_file_path).await {
-            let _ = fs::remove_file(&temp_file_path).await;
-            return Err(ConfigurationError::FileSystemError(err));
-        }
-
+        self.stage().await?.publish().await?;
         Ok(())
+    }
+
+    pub(crate) async fn stage(&self) -> ConfigurationResult<StagedFile> {
+        let path = get_base_directory()?.join(CONFIGURATION_FILE_NAME);
+        Ok(StagedFile::private(path, toml::to_string_pretty(self)?).await?)
     }
 
     pub async fn set_custom_filters(&mut self, custom_filters: &str) -> ConfigurationResult<()> {

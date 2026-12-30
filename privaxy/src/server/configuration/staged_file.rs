@@ -10,17 +10,32 @@ pub(crate) struct StagedFile {
 
 impl StagedFile {
     pub async fn write(target: PathBuf, contents: impl Into<String>) -> io::Result<Self> {
+        Self::stage(target, contents.into(), false).await
+    }
+
+    /// CA keys and configuration must be private from the first write.
+    pub async fn private(target: PathBuf, contents: String) -> io::Result<Self> {
+        Self::stage(target, contents, true).await
+    }
+
+    async fn stage(target: PathBuf, contents: String, private: bool) -> io::Result<Self> {
         let mut temporary = target.as_os_str().to_owned();
         temporary.push(format!(".{}.tmp", super::generate_random_hex(8)));
-        let file = Self {
-            temporary: temporary.into(),
-            target,
-        };
-        // Keep ownership in the blocking task. If its caller is cancelled,
-        // cleanup must happen after the writer has finished creating the file.
-        let contents = contents.into();
+        // Keep ownership in the blocking task through the final write, even
+        // if the caller is cancelled. Never follow a pre-existing temporary path.
         tokio::task::spawn_blocking(move || {
-            std::fs::write(&file.temporary, contents)?;
+            use std::io::Write;
+            let mut options = std::fs::OpenOptions::new();
+            options.create_new(true).write(true);
+            #[cfg(unix)]
+            if private {
+                use std::os::unix::fs::OpenOptionsExt;
+                options.mode(0o600);
+            }
+            let temporary = PathBuf::from(temporary);
+            let mut writer = options.open(&temporary)?;
+            let file = Self { temporary, target };
+            writer.write_all(contents.as_bytes())?;
             Ok(file)
         })
         .await
@@ -29,6 +44,25 @@ impl StagedFile {
 
     pub async fn read(&self) -> io::Result<String> {
         fs::read_to_string(&self.temporary).await
+    }
+
+    /// Install a newly generated key without replacing an existing file.
+    pub async fn publish_new(self) -> io::Result<()> {
+        fs::hard_link(&self.temporary, &self.target).await
+    }
+
+    /// A web certificate may also be managed by an external service. Detect
+    /// a replacement made while we were preparing a new signing identity.
+    pub async fn publish_if_unchanged(self, previous: Option<&[u8]>) -> io::Result<()> {
+        let Some(previous) = previous else {
+            return self.publish_new().await;
+        };
+        if fs::read(&self.target).await? != previous {
+            return Err(io::Error::other(
+                "The web certificate changed during rotation",
+            ));
+        }
+        self.publish().await
     }
 
     pub async fn publish(mut self) -> io::Result<()> {

@@ -34,6 +34,20 @@ impl Fixture {
         (fixture, cfg)
     }
 
+    /// Call before starting any services that read PRIVAXY_BASE_PATH.
+    #[allow(dead_code)]
+    pub async fn second_ca(&self) -> privaxy::configuration::Ca {
+        let alternate = self.home.join("second");
+        fs::DirBuilder::new()
+            .mode(0o700)
+            .create(&alternate)
+            .unwrap();
+        std::env::set_var("PRIVAXY_BASE_PATH", alternate);
+        let ca = Configuration::read_from_home().await.unwrap().ca;
+        std::env::set_var("PRIVAXY_BASE_PATH", &self.home);
+        ca
+    }
+
     pub async fn start(&mut self, cfg: &mut Configuration) -> reqwest::Client {
         assert!(self.server.is_none());
         let proxy = TcpListener::bind("127.0.0.1:0").await.unwrap();

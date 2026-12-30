@@ -83,6 +83,7 @@ async fn direct_and_http_management_share_one_runtime() {
         }
     });
     let (fixture, mut cfg) = Fixture::new().await;
+    let other = fixture.second_ca().await;
     std::env::set_var("PRIVAXY_IP_ADDRESS", "127.0.0.1");
     std::env::set_var("PRIVAXY_FILTER_PATH", "filters");
     std::env::set_var("PRIVAXY_USERSCRIPT_PATH", "userscripts");
@@ -140,6 +141,22 @@ async fn direct_and_http_management_share_one_runtime() {
     timeout(Duration::from_secs(15), filters(&handle, &admin, &proxy))
         .await
         .unwrap();
+
+    let mut pac = handle.pac_settings().await.unwrap();
+    pac.pac_enabled = !pac.pac_enabled;
+    let expected = other.get_ca_certificate().await.unwrap().to_pem().unwrap();
+    let (rotation, save, reload) = tokio::join!(
+        handle.replace_ca(serde_json::from_value(json!(other)).unwrap()),
+        handle.set_pac_settings(pac.clone()),
+        handle.reload()
+    );
+    rotation.unwrap();
+    save.unwrap();
+    reload.unwrap().wait().await.unwrap();
+    let saved = Configuration::read_from_home().await.unwrap();
+    assert_eq!(saved.ca, other);
+    assert_eq!(saved.network.pac_enabled, pac.pac_enabled);
+    assert_eq!(handle.ca_certificate().await.unwrap(), expected);
 }
 
 async fn cold_refresh(h: &PrivaxyHandle, lists: &TcpListener, proxy: &Client, fixture: &Fixture) {
