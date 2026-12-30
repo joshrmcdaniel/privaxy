@@ -2,7 +2,7 @@
 //!
 //! Userscript changes made in the web UI must take effect on the next request,
 //! not on the next reload. The proxy loop reads most configuration once per
-//! (re)start — `scriptlet_debug_logging` is read that way in `lib.rs` — so
+//! (re)start in `listener.rs`, so
 //! userscripts instead live behind this cheaply-cloneable handle, following the
 //! same pattern as [`crate::proxy::exclusions::LocalExclusionStore`] and
 //! [`crate::proxy::tls_failures::TlsFailureStore`]. Each API mutation replaces

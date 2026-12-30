@@ -1,46 +1,21 @@
 //! Run the server and its real updater in isolation, including a Unix reload.
 #![cfg(unix)]
 
+mod support;
+
 use adblock::filters::response::MAX_RESPONSE_RULES;
-use privaxy::configuration::{generate_random_hex, Configuration, Filter, FilterGroup};
-use std::{
-    fs,
-    os::unix::fs::DirBuilderExt,
-    path::PathBuf,
-    process::{Child, Command},
-    time::Duration,
-};
+use privaxy::configuration::{Filter, FilterGroup};
+use std::time::Duration;
+use support::Fixture;
 use tokio::{
     io::{AsyncBufReadExt, AsyncWriteExt, BufReader},
     net::TcpListener,
     time::{sleep, timeout},
 };
 
-struct Fixture {
-    home: PathBuf,
-    server: Option<Child>,
-}
-
-impl Drop for Fixture {
-    fn drop(&mut self) {
-        if let Some(child) = &mut self.server {
-            let _ = child.kill();
-            let _ = child.wait();
-        }
-        let _ = fs::remove_dir_all(&self.home);
-    }
-}
-
 #[tokio::test]
 async fn subscription_refresh_toggle_custom_filters_and_sighup() {
-    // This integration test has its own process. Set the home before asking
-    // Privaxy to generate the temporary CA, passwords or any configuration.
-    let home = std::env::temp_dir().join(format!("privaxy-reload-{}", generate_random_hex(16)));
-    fs::DirBuilder::new().mode(0o700).create(&home).unwrap();
-    let mut fixture = Fixture { home, server: None };
-    std::env::set_var("PRIVAXY_BASE_PATH", &fixture.home);
-    privaxy::install_tls_provider();
-    let mut cfg = Configuration::read_from_home().await.unwrap();
+    let (mut fixture, mut cfg) = Fixture::new().await;
     let origin = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let url = format!("http://{}", origin.local_addr().unwrap());
     // A subscription can prune a key but cannot introduce a substitution.
@@ -69,20 +44,6 @@ async fn subscription_refresh_toggle_custom_filters_and_sighup() {
             let _ = stream.write_all(format!("HTTP/1.1 200 OK\r\nContent-Type: {mime}\r\nConnection: close\r\n\r\n{body}").as_bytes()).await;
         }
     });
-    let proxy = TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let web = TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let api = format!("http://{}/api", web.local_addr().unwrap());
-    let client = reqwest::Client::builder()
-        .no_proxy()
-        .proxy(reqwest::Proxy::all(format!("http://{}", proxy.local_addr().unwrap())).unwrap())
-        .timeout(Duration::from_secs(2))
-        .build()
-        .unwrap();
-    cfg.network.bind_addr = "127.0.0.1".into();
-    cfg.network.proxy_port = proxy.local_addr().unwrap().port();
-    cfg.network.web_port = web.local_addr().unwrap().port();
-    cfg.auth.username = Some("fixture".into());
-    cfg.auth.password_hash = Some(generate_random_hex(32));
     cfg.filters = vec![Filter {
         enabled: true,
         title: "local".into(),
@@ -90,18 +51,8 @@ async fn subscription_refresh_toggle_custom_filters_and_sighup() {
         file_name: "local.txt".into(),
         url: format!("{url}/list").parse().unwrap(),
     }];
-    cfg.save().await.unwrap();
-    drop((proxy, web));
-    fixture.server = Some(
-        Command::new(env!("CARGO_BIN_EXE_privaxy"))
-            .env("PRIVAXY_IP_ADDRESS", "127.0.0.1")
-            .env("PRIVAXY_FILTER_PATH", "filters")
-            .env("PRIVAXY_USERSCRIPT_PATH", "userscripts")
-            .env("NO_PROXY", "127.0.0.1")
-            .env("no_proxy", "127.0.0.1")
-            .spawn()
-            .unwrap(),
-    );
+    let client = fixture.start(&mut cfg).await;
+    let api = format!("http://127.0.0.1:{}/api", cfg.network.web_port);
 
     let check = async |expected: &str| {
         timeout(Duration::from_secs(10), async {
@@ -200,12 +151,8 @@ async fn subscription_refresh_toggle_custom_filters_and_sighup() {
     // Restore the enabled subscription and edit the custom filter on disk.
     cfg.custom_filters = vec!["/api?$replace=/old/reloaded/".into()];
     cfg.save().await.unwrap();
-    assert!(Command::new("kill")
-        .arg("-HUP")
-        .arg(fixture.server.as_ref().unwrap().id().to_string())
-        .status()
-        .unwrap()
-        .success());
+    fixture.signal("-HUP");
     check(r#"{"ads":1,"label":"reloaded"}"#).await;
     check_status(&[]).await;
+    fixture.stop().await;
 }

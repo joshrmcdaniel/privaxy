@@ -1,0 +1,108 @@
+//! Exercise cold and cached starts without reaching a public subscription.
+#![cfg(unix)]
+
+mod support;
+
+use privaxy::configuration::{Filter, FilterGroup};
+use std::time::Duration;
+use support::{wait_status, Fixture};
+use tokio::{
+    net::{TcpListener, TcpStream},
+    time::timeout,
+};
+use warp::Filter as _;
+
+#[tokio::test]
+async fn web_precedes_filters_and_offline_boot_recovers() {
+    let (mut fixture, mut cfg) = Fixture::new().await;
+    let origin = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}", origin.local_addr().unwrap());
+    let custom = format!("{url}/custom.js");
+    let subscribed = format!("{url}/subscribed.js");
+    cfg.custom_filters = vec!["/custom.js".into()];
+    cfg.filters.push(Filter {
+        enabled: true,
+        title: "fixture".into(),
+        group: FilterGroup::Ads,
+        file_name: "fixture.txt".into(),
+        url: format!("{url}/list").parse().unwrap(),
+    });
+    let proxy = fixture.start(&mut cfg).await;
+    let api = format!("http://127.0.0.1:{}/api/filters", cfg.network.web_port);
+    let admin = reqwest::Client::builder()
+        .no_proxy()
+        .timeout(Duration::from_secs(5))
+        .build()
+        .unwrap();
+    let key = cfg.auth.api_key.clone();
+    let refresh = async |api: &str| {
+        let response = admin
+            .post(format!("{api}/refresh"))
+            .header("X-Api-Key", &key)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(response.status(), 202);
+    };
+    let failures = async |api: &str| {
+        admin
+            .get(format!("{api}/failures"))
+            .header("X-Api-Key", &key)
+            .send()
+            .await
+            .unwrap()
+            .error_for_status()
+            .unwrap()
+            .json::<Vec<serde_json::Value>>()
+            .await
+            .unwrap()
+    };
+
+    // Hold the initial list download open. The web listener already answered
+    // in start(), but no request may reach the proxy's initial empty engine.
+    let (download, _) = timeout(Duration::from_secs(5), origin.accept())
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(failures(&api).await.is_empty());
+    assert!(TcpStream::connect(("127.0.0.1", cfg.network.proxy_port))
+        .await
+        .is_err());
+    drop(download);
+    wait_status(&proxy, &custom, 403).await;
+    let errors = failures(&api).await;
+    assert_eq!(errors.len(), 1);
+    assert_eq!(errors[0]["file_name"], "fixture.txt");
+
+    // Bring the origin online and verify the effect of a manual refresh.
+    let (list, current) = tokio::sync::watch::channel(Some("/subscribed.js"));
+    let subscription = warp::path("list").map(move || match *current.borrow() {
+        Some(rules) => warp::reply::with_status(rules, http::StatusCode::OK),
+        None => warp::reply::with_status("", http::StatusCode::SERVICE_UNAVAILABLE),
+    });
+    let routes = subscription.or(warp::any().map(|| "ok"));
+    let online = tokio::spawn(warp::serve(routes).incoming(origin).run());
+    wait_status(&proxy, &subscribed, 200).await;
+    refresh(&api).await;
+    wait_status(&proxy, &subscribed, 403).await;
+    assert!(failures(&api).await.is_empty());
+    fixture.stop().await;
+
+    // A failed update must leave cached rules active and the error visible.
+    list.send(None).unwrap();
+    let proxy = fixture.start(&mut cfg).await;
+    let api = format!("http://127.0.0.1:{}/api/filters", cfg.network.web_port);
+    wait_status(&proxy, &subscribed, 403).await;
+    refresh(&api).await;
+    assert_eq!(failures(&api).await[0]["file_name"], "fixture.txt");
+    wait_status(&proxy, &subscribed, 403).await;
+    wait_status(&proxy, &custom, 403).await;
+
+    list.send(Some("/updated.js")).unwrap();
+    refresh(&api).await;
+    wait_status(&proxy, &format!("{url}/updated.js"), 403).await;
+    wait_status(&proxy, &subscribed, 200).await;
+    assert!(failures(&api).await.is_empty());
+    fixture.stop().await;
+    online.abort();
+}

@@ -75,8 +75,7 @@ impl ConfigurationUpdater {
         let (ready_sender, ready_receiver) = oneshot::channel();
         tokio::spawn(async move {
             let mut ready_sender = Some(ready_sender);
-            loop {
-                let mut configuration = self.rx.recv().await.unwrap();
+            while let Some(mut configuration) = self.rx.recv().await {
                 // Abort the previously-spawned filters_updater so it doesn't
                 // keep running in the background holding its own Configuration
                 // clone and racing to replace the engine on its own timer.
@@ -123,6 +122,9 @@ impl ConfigurationUpdater {
 
                 log::info!("Applied new configuration");
             }
+            // The last sender was dropped on shutdown. Stop the periodic
+            // refresh task as well so it cannot outlive the server.
+            self.filters_updater_abort_handle.abort();
         });
         ready_receiver
     }

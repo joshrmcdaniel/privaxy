@@ -274,7 +274,7 @@ impl Configuration {
     pub async fn set_exclusions(
         &mut self,
         exclusions: &str,
-        local_exclusion_store: crate::exclusions::LocalExclusionStore,
+        local_exclusion_store: crate::proxy::exclusions::LocalExclusionStore,
     ) -> ConfigurationResult<()> {
         self.exclusions = Self::deserialize_lines(exclusions);
 
