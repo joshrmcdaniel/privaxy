@@ -8,26 +8,14 @@ use std::{net::SocketAddr, sync::Arc};
 use tokio_rustls::TlsAcceptor;
 
 pub(crate) async fn run(runtime: Arc<Runtime>) {
-    let server = &runtime.server;
     let mut previous_tls = None;
     loop {
         log::info!("Starting Privaxy frontend");
-        let reload = runtime.reload.notified();
-        let frontend = super::get_frontend(
-            server.requests_broadcast_sender.clone(),
-            server.statistics.clone(),
-            &runtime.blocker,
-            &server.configuration_updater_sender,
-            &server.configuration_save_lock,
-            &server.local_exclusion_store,
-            &server.tls_failure_store,
-            &server.filter_failure_store,
-            &server.user_script_store,
-            &server.gm_storage,
-            &runtime.private_network_access,
-            runtime.reload.clone(),
-            runtime.log_handle.clone(),
-        );
+        let mut changes = runtime.reload.subscribe();
+        let reload = async {
+            let _ = changes.changed().await;
+        };
+        let frontend = super::get_frontend(crate::PrivaxyHandle::new(runtime.clone()));
         let config = runtime.configuration().await;
         let addr = SocketAddr::new(bind_ip(&config.network), config.network.web_port);
         let tls = if config.network.tls {

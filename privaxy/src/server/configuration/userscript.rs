@@ -21,7 +21,9 @@ use thiserror::Error;
 use tokio::fs;
 use url::Url;
 
-use super::generate_random_hex;
+use super::{generate_random_hex, ConfigurationResult, StagedFile};
+
+const USERSCRIPT_REQUEST_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(60);
 
 /// Directory, relative to the configuration base directory, holding script
 /// bodies.
@@ -186,7 +188,7 @@ impl UserScript {
         let path = self.body_path()?;
 
         fs::create_dir_all(get_userscript_directory()).await?;
-        fs::write(path, body).await?;
+        StagedFile::write(path, body).await?.publish().await?;
 
         Ok(())
     }
@@ -223,6 +225,21 @@ impl UserScript {
         &mut self,
         http_client: &reqwest::Client,
     ) -> super::ConfigurationResult<UserScriptUpdate> {
+        self.stage_update(http_client).await?.publish(self).await
+    }
+
+    async fn local_body(&self) -> ConfigurationResult<Option<String>> {
+        match fs::read_to_string(self.body_path()?).await {
+            Ok(body) => Ok(Some(body)),
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(None),
+            Err(err) => Err(err.into()),
+        }
+    }
+
+    async fn stage_update(
+        &self,
+        http_client: &reqwest::Client,
+    ) -> ConfigurationResult<StagedScript> {
         let install_url = self.url.clone().ok_or_else(|| {
             super::ConfigurationError::UserScript(UserScriptError::InvalidRequireUrl(
                 "script has no remote URL to update from".to_string(),
@@ -231,10 +248,12 @@ impl UserScript {
 
         // The directives live in the body we already have, so the local copy is
         // what tells us where to look for a newer one.
-        let local = match self.read_body().await {
-            Ok(body) => UserScriptMetadata::parse(&body).ok(),
-            Err(_) => None,
-        };
+        let local_body = self.local_body().await?;
+        let local = local_body
+            .as_deref()
+            .and_then(|body| UserScriptMetadata::parse(body).ok());
+        let original = local_body.as_deref().map(super::calculate_sha256_hex);
+        drop(local_body);
 
         let update_url = local
             .as_ref()
@@ -252,7 +271,11 @@ impl UserScript {
 
             let local_version = local.as_ref().and_then(|metadata| metadata.version.clone());
             if !is_newer_version(remote.version.as_deref(), local_version.as_deref()) {
-                return Ok(UserScriptUpdate::AlreadyCurrent);
+                return Ok(StagedScript {
+                    original,
+                    title: self.title.clone(),
+                    replacement: None,
+                });
             }
         }
 
@@ -267,17 +290,109 @@ impl UserScript {
             .map(|(previous, current)| previous == current)
             .unwrap_or(false);
 
-        self.title = metadata.name.clone();
-
-        if unchanged {
-            return Ok(UserScriptUpdate::AlreadyCurrent);
-        }
-
-        self.write_body(&body).await?;
-
-        Ok(UserScriptUpdate::Updated {
-            version: metadata.version,
+        let replacement = if unchanged {
+            None
+        } else {
+            fs::create_dir_all(get_userscript_directory()).await?;
+            Some((
+                StagedFile::write(self.body_path()?, body).await?,
+                metadata.version,
+            ))
+        };
+        Ok(StagedScript {
+            original,
+            title: metadata.name,
+            replacement,
         })
+    }
+}
+
+struct StagedScript {
+    original: Option<String>,
+    title: String,
+    replacement: Option<(StagedFile, Option<String>)>,
+}
+
+impl StagedScript {
+    async fn publish(self, script: &mut UserScript) -> ConfigurationResult<UserScriptUpdate> {
+        let update = match self.replacement {
+            Some((file, version)) => {
+                file.publish().await?;
+                UserScriptUpdate::Updated { version }
+            }
+            None => UserScriptUpdate::AlreadyCurrent,
+        };
+        script.title = self.title;
+        Ok(update)
+    }
+}
+
+/// The caller rechecks the configuration and every body under the script
+/// lock before publishing any part of a batch. Titles alone miss local edits.
+pub(crate) struct ScriptUpdates(Vec<(usize, ConfigurationResult<StagedScript>)>);
+
+impl UserScriptsConfig {
+    pub(crate) async fn stage_updates(
+        &self,
+        client: &reqwest::Client,
+        only: Option<&str>,
+    ) -> ScriptUpdates {
+        let jobs = self
+            .scripts
+            .iter()
+            .enumerate()
+            .filter(|(_, script)| match only {
+                Some(file) => script.file_name == file,
+                None => script.enabled && script.url.is_some(),
+            })
+            .map(|(index, script)| async move { (index, script.stage_update(client).await) });
+        ScriptUpdates(futures::future::join_all(jobs).await)
+    }
+}
+
+impl ScriptUpdates {
+    pub(crate) async fn bodies_unchanged(
+        &self,
+        scripts: &UserScriptsConfig,
+    ) -> ConfigurationResult<bool> {
+        for (index, result) in &self.0 {
+            let Ok(update) = result else { continue };
+            let body = scripts.scripts[*index].local_body().await?;
+            if body.as_deref().map(super::calculate_sha256_hex) != update.original {
+                return Ok(false);
+            }
+        }
+        Ok(true)
+    }
+
+    pub(crate) async fn publish(self, scripts: &mut UserScriptsConfig) -> Vec<UserScriptRefresh> {
+        let mut outcomes = Vec::with_capacity(self.0.len());
+        for (index, result) in self.0 {
+            let script = &mut scripts.scripts[index];
+            let update = match result {
+                Ok(download) => download.publish(script).await,
+                Err(err) => Err(err),
+            };
+            let outcome = match update {
+                Ok(UserScriptUpdate::Updated { version }) => {
+                    log::info!("Updated userscript '{}'", script.title);
+                    RefreshOutcome::Updated { version }
+                }
+                Ok(UserScriptUpdate::AlreadyCurrent) => RefreshOutcome::AlreadyCurrent,
+                Err(err) => {
+                    log::warn!("Failed to update userscript '{}': {err}", script.title);
+                    RefreshOutcome::Failed {
+                        error: err.to_string(),
+                    }
+                }
+            };
+            outcomes.push(UserScriptRefresh {
+                file_name: script.file_name.clone(),
+                title: script.title.clone(),
+                outcome,
+            });
+        }
+        outcomes
     }
 }
 
@@ -335,7 +450,11 @@ pub(crate) async fn fetch_userscript(
     url: &Url,
     http_client: &reqwest::Client,
 ) -> super::ConfigurationResult<String> {
-    let response = http_client.get(url.as_str()).send().await?;
+    let response = http_client
+        .get(url.as_str())
+        .timeout(USERSCRIPT_REQUEST_TIMEOUT)
+        .send()
+        .await?;
 
     if !response.status().is_success() {
         return Err(super::ConfigurationError::UserScriptFetchError(format!(
@@ -451,7 +570,11 @@ pub(crate) async fn get_userscript_asset_bytes(
         }
     }
 
-    let response = http_client.get(url.as_str()).send().await?;
+    let response = http_client
+        .get(url.as_str())
+        .timeout(USERSCRIPT_REQUEST_TIMEOUT)
+        .send()
+        .await?;
     if !response.status().is_success() {
         return Err(super::ConfigurationError::UserScriptFetchError(format!(
             "{} returned {}",

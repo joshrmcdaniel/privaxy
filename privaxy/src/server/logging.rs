@@ -6,7 +6,7 @@
 //! [`init`] therefore builds `env_logger::Logger`s for stderr formatting, then
 //! wraps them so each record is additionally pushed into a bounded ring buffer
 //! (for backlog replay) and broadcast to live WebSocket subscribers (see
-//! `web_gui::logs`).
+//! `PrivaxyHandle::watch_logs`).
 //!
 //! Verbosity of the application's own (`privaxy`-targeted) records is governed
 //! by a [`LogHandle`]'s atomic level, which the web UI can change on the fly

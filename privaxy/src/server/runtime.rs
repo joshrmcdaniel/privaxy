@@ -23,7 +23,7 @@ use std::{
     time::Duration,
 };
 use tokio::net::TcpListener;
-use tokio::sync::{broadcast, mpsc, oneshot, Mutex, Notify};
+use tokio::sync::{broadcast, mpsc, oneshot, watch, Mutex};
 
 #[derive(Debug, Clone)]
 pub struct PrivaxyServer {
@@ -46,7 +46,14 @@ pub(crate) struct Runtime {
     pub blocker: AdblockRequester,
     pub private_network_access: PrivateNetworkAccess,
     pub log_handle: LogHandle,
-    pub reload: Arc<Notify>,
+    pub reload: watch::Sender<()>,
+    pub filter_updates: crate::configuration::RebuildQueue,
+    pub refresh_lock: Arc<Mutex<()>>,
+    pub script_lock: Arc<Mutex<()>>,
+    // Preserve the management client's redirects and proxy settings. The
+    // proxy's own client has deliberately different transport policies.
+    pub management_client: reqwest::Client,
+    pub updates: crate::management::UpdateChecker,
     last_good: std::sync::Mutex<Arc<Configuration>>,
 }
 
@@ -56,6 +63,7 @@ pub(crate) struct Startup {
     pub ca_certificate: X509,
     pub ca_private_key: PKey<Private>,
     pub initial_filters_ready: oneshot::Receiver<()>,
+    pub proxy_reload: watch::Receiver<()>,
 }
 
 pub(crate) async fn initialize() -> Result<Startup, String> {
@@ -92,25 +100,13 @@ pub(crate) async fn initialize() -> Result<Startup, String> {
     let blocking_disabled_store = BlockingDisabledStore(Arc::new(RwLock::new(false)));
     let blocker = AdblockRequester::new(blocking_disabled_store.clone());
 
-    let updater = ConfigurationUpdater::new(
-        config.clone(),
-        client.clone(),
-        blocker.clone(),
-        filter_failure_store.clone(),
-        user_script_store.clone(),
-        None,
-    )
-    .await;
-    let configuration_updater_sender = updater.tx.clone();
-    configuration_updater_sender
-        .send(config.clone())
-        .await
-        .map_err(|_| "Filter updater unavailable at startup")?;
-    let initial_filters_ready = updater.start();
-
+    let updater = ConfigurationUpdater::new();
+    // Register before exposing the handle or starting either listener. An
+    // early SIGHUP must still apply policy and scripts before the first bind.
+    let (reload, proxy_reload) = watch::channel(());
     let server = PrivaxyServer {
         ca_certificate_pem,
-        configuration_updater_sender,
+        configuration_updater_sender: updater.tx.clone(),
         configuration_save_lock: Arc::new(Mutex::new(())),
         blocking_disabled_store,
         statistics,
@@ -127,14 +123,23 @@ pub(crate) async fn initialize() -> Result<Startup, String> {
         blocker,
         private_network_access,
         log_handle,
-        reload: Arc::new(Notify::new()),
-        last_good: std::sync::Mutex::new(Arc::new(config)),
+        reload,
+        filter_updates: updater.queue.clone(),
+        refresh_lock: Arc::new(Mutex::new(())),
+        script_lock: Arc::new(Mutex::new(())),
+        updates: Default::default(),
+        management_client: reqwest::Client::builder()
+            .build()
+            .map_err(|e| e.to_string())?,
+        last_good: std::sync::Mutex::new(Arc::new(config.clone())),
     });
+    let initial_filters_ready = updater.start(&runtime, config);
     Ok(Startup {
         runtime,
         ca_certificate,
         ca_private_key,
         initial_filters_ready,
+        proxy_reload,
     })
 }
 
@@ -167,6 +172,9 @@ impl Runtime {
     /// outside the lock. If the file is broken, leave live settings alone.
     /// They can be newer than the last listener configuration.
     pub async fn reload_proxy_settings(&self) -> Option<Arc<Configuration>> {
+        // Always take the script lock before the save lock. Never hold the
+        // latter while resolving @require assets.
+        let _scripts = self.script_lock.lock().await;
         let server = &self.server;
         let config = {
             let _guard = server.configuration_save_lock.lock().await;
@@ -232,7 +240,7 @@ mod tests {
     async fn reload_interrupts_a_busy_port_retry() {
         let occupied = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let address = occupied.local_addr().unwrap();
-        let reload = Notify::new();
+        let reload = tokio::sync::Notify::new();
         let binding = bind_listener("test", address, reload.notified());
         tokio::pin!(binding);
         assert!(futures::poll!(&mut binding).is_pending());

@@ -203,6 +203,7 @@ mod tests {
     /// it: the body still runs and the failure is reported as a warning.
     #[tokio::test]
     async fn unreachable_require_becomes_a_warning() {
+        crate::install_tls_provider();
         let body = "// ==UserScript==\n// @name Needs a library\n// @match <all_urls>\n\
                     // @require http://127.0.0.1:1/never-listening.js\n// ==/UserScript==\nvoid 0;\n";
         let script = UserScript {

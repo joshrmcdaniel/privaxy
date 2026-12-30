@@ -1,6 +1,6 @@
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::env;
 use std::path::{Path, PathBuf};
 use tokio::fs;
@@ -298,6 +298,20 @@ pub(crate) fn calc_filter_filename(filename: &str) -> String {
 }
 
 impl Filter {
+    /// Keep the validated download private until its rebuild reaches the worker.
+    pub(crate) async fn stage_download(
+        &self,
+        contents: String,
+    ) -> super::ConfigurationResult<FilterDownload> {
+        let directory = get_filter_directory();
+        fs::create_dir_all(&directory).await?;
+        let file = super::StagedFile::write(directory.join(&self.file_name), contents).await?;
+        Ok(FilterDownload {
+            filter: self.clone(),
+            file,
+        })
+    }
+
     pub(super) async fn update(
         &mut self,
         http_client: &reqwest::Client,
@@ -393,21 +407,31 @@ impl Filter {
     }
 }
 
-/// Never truncate the live cache during an update. A reader sees either the
-/// previous complete list or the new one, even if an update is interrupted.
+pub(crate) struct FilterDownload {
+    pub filter: Filter,
+    file: super::StagedFile,
+}
+
+impl FilterDownload {
+    pub async fn read(&self) -> std::io::Result<String> {
+        self.file.read().await
+    }
+
+    pub async fn publish(self, failures: &super::FilterFailureStore) -> Result<(), String> {
+        if let Err(err) = self.file.publish().await {
+            failures.record(&self.filter, &err.to_string());
+            return Err(format!("Unable to cache '{}': {err}", self.filter.title));
+        }
+        failures.clear(&self.filter.file_name);
+        Ok(())
+    }
+}
+
 async fn write_filter_cache(path: &Path, contents: &str) -> std::io::Result<()> {
-    let mut temporary_name = path.as_os_str().to_owned();
-    temporary_name.push(format!(".{}.tmp", super::generate_random_hex(8)));
-    let temporary_path = PathBuf::from(temporary_name);
-    if let Err(err) = fs::write(&temporary_path, contents).await {
-        let _ = fs::remove_file(&temporary_path).await;
-        return Err(err);
-    }
-    if let Err(err) = fs::rename(&temporary_path, path).await {
-        let _ = fs::remove_file(&temporary_path).await;
-        return Err(err);
-    }
-    Ok(())
+    super::StagedFile::write(path.to_owned(), contents)
+        .await?
+        .publish()
+        .await
 }
 
 impl std::fmt::Display for Filter {
@@ -557,6 +581,7 @@ pub(crate) async fn get_filters_content(
     configuration: &mut super::Configuration,
     http_client: &reqwest::Client,
     filter_failure_store: &super::FilterFailureStore,
+    mut refreshed: BTreeMap<String, String>,
 ) -> Vec<FilterList> {
     let mut filters = Vec::new();
     let enabled_count = configuration
@@ -567,9 +592,14 @@ pub(crate) async fn get_filters_content(
     log::info!("Loading {enabled_count} enabled filter lists");
 
     let futures = configuration.get_enabled_filters().map(|filter| {
-        let http_client = http_client.clone();
+        // A receipt must cover the downloaded bytes even if the on-disk
+        // cache changes while other subscriptions are still loading.
+        let contents = refreshed.remove(&filter.file_name);
         async move {
-            let result = filter.get_contents(&http_client).await;
+            let result = match contents {
+                Some(contents) => Ok(contents),
+                None => filter.get_contents(http_client).await,
+            };
             (filter, result)
         }
     });
@@ -827,6 +857,36 @@ mod tests {
             error,
             super::super::ConfigurationError::UnableToRetrieveDefaultFilters(_)
         ));
+    }
+
+    #[tokio::test]
+    async fn rejected_download_keeps_the_previous_cache_and_cleans_up() {
+        let cache = TestCache::new();
+        let filter = cached_filter();
+        let path = cache.0.join(&filter.file_name);
+        fs::write(&path, "/previous.js").await.unwrap();
+        let file = super::super::StagedFile::write(path.clone(), "/fresh.js")
+            .await
+            .unwrap();
+        assert_eq!(file.read().await.unwrap(), "/fresh.js");
+        assert_eq!(fs::read_to_string(&path).await.unwrap(), "/previous.js");
+        drop(file);
+        assert_eq!(fs::read_to_string(&path).await.unwrap(), "/previous.js");
+        assert_eq!(std::fs::read_dir(&cache.0).unwrap().count(), 1);
+
+        let failures = super::super::FilterFailureStore::new();
+        let directory = cache.0.join("directory");
+        fs::create_dir(&directory).await.unwrap();
+        let file = super::super::StagedFile::write(directory, "/fresh.js")
+            .await
+            .unwrap();
+        let download = FilterDownload {
+            file,
+            filter: filter.clone(),
+        };
+        assert!(download.publish(&failures).await.is_err());
+        assert_eq!(failures.entries()[0].file_name, filter.file_name);
+        assert_eq!(std::fs::read_dir(&cache.0).unwrap().count(), 2);
     }
 
     #[tokio::test]

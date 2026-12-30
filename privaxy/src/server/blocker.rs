@@ -230,10 +230,6 @@ impl AdblockRequester {
         }
     }
 
-    pub(crate) fn blocking_disabled_store(&self) -> BlockingDisabledStore {
-        self.blocking_disabled.clone()
-    }
-
     // Read the same engine that handles traffic, including while blocking is
     // paused. A failed rebuild leaves the previous status in effect.
     pub(crate) fn disabled_response_modifiers(&self) -> Vec<&'static str> {
