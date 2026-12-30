@@ -2,32 +2,19 @@ use super::{json_status, with_arc, with_configuration_save_lock};
 use crate::{
     configuration::{Configuration, StatisticsConfig},
     statistics::{
-        history::{HistoryQuery, HistorySnapshot, HistoryStore},
+        history::{HistoryQuery, HistoryStore},
         Statistics,
     },
 };
 use futures::{SinkExt, StreamExt};
 use http::StatusCode;
-use serde::Serialize;
+use privaxy_types::statistics::{HistoryEvent, StatisticsSettings, StatisticsSettingsResponse};
 use std::{convert::Infallible, sync::Arc, time::Duration};
 use warp::{
     filters::BoxedFilter,
     ws::{Message, WebSocket, Ws},
     Filter, Reply,
 };
-
-#[derive(Serialize)]
-#[serde(tag = "type", rename_all = "snake_case")]
-enum HistoryUpdate {
-    Snapshot { snapshot: Box<HistorySnapshot> },
-    Error { error: String },
-}
-
-#[derive(Serialize)]
-struct SettingsResponse {
-    config: StatisticsConfig,
-    status: crate::statistics::history::HistoryStatus,
-}
 
 fn error(message: &str) -> Box<dyn Reply> {
     json_status(StatusCode::INTERNAL_SERVER_ERROR, message)
@@ -38,8 +25,8 @@ async fn get_settings(statistics: Statistics) -> Result<Box<dyn Reply>, Infallib
         return Ok(error("Statistics worker unavailable"));
     };
     Ok(match Configuration::read_from_home().await {
-        Ok(configuration) => Box::new(warp::reply::json(&SettingsResponse {
-            config: configuration.statistics,
+        Ok(configuration) => Box::new(warp::reply::json(&StatisticsSettingsResponse {
+            config: configuration.statistics.into(),
             status: history.status(),
         })),
         Err(err) => error(&err.to_string()),
@@ -47,10 +34,11 @@ async fn get_settings(statistics: Statistics) -> Result<Box<dyn Reply>, Infallib
 }
 
 async fn put_settings(
-    config: StatisticsConfig,
+    config: StatisticsSettings,
     statistics: Statistics,
     lock: Arc<tokio::sync::Mutex<()>>,
 ) -> Result<Box<dyn Reply>, Infallible> {
+    let config = StatisticsConfig::from(config);
     if let Err(message) = config.validate() {
         return Ok(json_status(StatusCode::UNPROCESSABLE_ENTITY, &message));
     }
@@ -128,10 +116,10 @@ async fn stream_history(socket: WebSocket, history: HistoryStore, query: History
         loop {
             updates.borrow_and_update();
             let update = match history.query_committed(query.clone()).await {
-                Ok(snapshot) => HistoryUpdate::Snapshot {
+                Ok(snapshot) => HistoryEvent::Snapshot {
                     snapshot: Box::new(snapshot),
                 },
-                Err(error) => HistoryUpdate::Error { error },
+                Err(error) => HistoryEvent::Error { error },
             };
             let Ok(json) = serde_json::to_string(&update) else {
                 break;

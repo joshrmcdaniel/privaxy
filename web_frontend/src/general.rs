@@ -4,8 +4,11 @@ use crate::failure_banner;
 use crate::success_banner;
 use crate::{api, save_button, ApiError};
 use gloo_utils::format::JsValueSerdeExt;
+use privaxy_types::settings::{
+    CaRequest, DohConfig, DohMode, NetworkResponse, UpdateNetworkRequest,
+};
 use regex::Regex;
-use serde::{Deserialize, Serialize};
+use serde::Deserialize;
 use wasm_bindgen::prelude::*;
 use wasm_bindgen::JsCast;
 use wasm_bindgen_futures::spawn_local;
@@ -22,7 +25,7 @@ extern "C" {
 pub enum Message {
     Load,
     Save,
-    NetworkLoadSuccess(NetworkConfig),
+    NetworkLoadSuccess(NetworkDraft),
     LoadFailed(String),
     UpdateProxyPort(String),
     UpdateBindAddr(String),
@@ -51,66 +54,58 @@ enum SettingType {
     Checkbox(bool),
 }
 
-#[derive(Debug, Clone, Deserialize, Serialize, PartialEq, Eq)]
-/// Network configuration for Privaxy
-pub struct NetworkConfig {
-    /// Bind address for the proxy server.
-    pub bind_addr: String,
-    /// Port for the proxy server.
-    pub proxy_port: u16,
-    /// Port for the web server.
-    pub web_port: u16,
-    /// Enable TLS for the web server.
-    pub tls: bool,
-    /// Full base URL of the web GUI as reachable by clients (e.g. behind a
-    /// reverse proxy). Empty when unset; always serialized so that an empty
-    /// string clears the setting server-side.
-    #[serde(default)]
-    pub gui_url: String,
-    /// DNS-over-HTTPS interception policy.
-    #[serde(default)]
-    pub doh: DohConfig,
+// Only the editable fields belong in a form. The browser uses an empty
+// string for an unset URL and always sends that value on an explicit clear.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct NetworkDraft {
+    bind_addr: String,
+    proxy_port: u16,
+    web_port: u16,
+    tls: bool,
+    gui_url: String,
+    doh: DohConfig,
 }
 
-/// How DNS-over-HTTPS requests passing through the proxy are handled. Mirrors
-/// the backend `configuration::DohMode`.
-#[derive(Debug, Clone, Copy, Default, Deserialize, Serialize, PartialEq, Eq)]
-#[serde(rename_all = "lowercase")]
-pub enum DohMode {
-    Off,
-    #[default]
-    Block,
-    Redirect,
-}
-
-impl DohMode {
-    fn as_value(&self) -> &'static str {
-        match self {
-            DohMode::Off => "off",
-            DohMode::Block => "block",
-            DohMode::Redirect => "redirect",
-        }
-    }
-
-    fn from_value(value: &str) -> Self {
-        match value {
-            "off" => DohMode::Off,
-            "redirect" => DohMode::Redirect,
-            _ => DohMode::Block,
+impl From<NetworkResponse> for NetworkDraft {
+    fn from(response: NetworkResponse) -> Self {
+        Self {
+            bind_addr: response.bind_addr,
+            proxy_port: response.proxy_port,
+            web_port: response.web_port,
+            tls: response.tls,
+            gui_url: response.gui_url.unwrap_or_default(),
+            doh: response.doh,
         }
     }
 }
 
-/// DNS-over-HTTPS interception configuration. Mirrors the backend
-/// `configuration::DohConfig`.
-#[derive(Debug, Clone, Default, Deserialize, Serialize, PartialEq, Eq)]
-pub struct DohConfig {
-    #[serde(default)]
-    pub mode: DohMode,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub upstream: Option<String>,
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub extra_hosts: Vec<String>,
+impl From<&NetworkDraft> for UpdateNetworkRequest {
+    fn from(draft: &NetworkDraft) -> Self {
+        Self {
+            bind_addr: draft.bind_addr.clone(),
+            proxy_port: draft.proxy_port,
+            web_port: draft.web_port,
+            tls: draft.tls,
+            gui_url: Some(draft.gui_url.clone()),
+            doh: Some(draft.doh.clone()),
+        }
+    }
+}
+
+fn doh_mode_value(mode: DohMode) -> &'static str {
+    match mode {
+        DohMode::Off => "off",
+        DohMode::Block => "block",
+        DohMode::Redirect => "redirect",
+    }
+}
+
+fn doh_mode(value: &str) -> DohMode {
+    match value {
+        "off" => DohMode::Off,
+        "redirect" => DohMode::Redirect,
+        _ => DohMode::Block,
+    }
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -122,16 +117,11 @@ struct CaConfig {
     dirty: bool,
 }
 
-#[derive(Serialize)]
-struct CaPayload<'a> {
-    ca_certificate: &'a str,
-    ca_private_key: &'a str,
-}
-
-async fn save_ca_certificate(cert_pem: &str, key_pem: &str) -> Result<(), ApiError> {
-    let body = serde_json::to_string(&CaPayload {
-        ca_certificate: cert_pem,
-        ca_private_key: key_pem,
+async fn save_ca_certificate(cert_pem: String, key_pem: String) -> Result<(), ApiError> {
+    let body = serde_json::to_string(&CaRequest {
+        ca_certificate: Some(cert_pem),
+        ca_private_key: Some(key_pem),
+        ..Default::default()
     })
     .unwrap();
     let req = gloo_net::http::Request::put("/api/settings/ca-certificate")
@@ -158,7 +148,7 @@ async fn save_ca_certificate(cert_pem: &str, key_pem: &str) -> Result<(), ApiErr
     }
 }
 
-#[derive(Debug, Clone, Deserialize, Serialize, PartialEq, Eq)]
+#[derive(Deserialize)]
 struct ExternCaCertificateValidation {
     valid: bool,
     error: Option<String>,
@@ -166,8 +156,8 @@ struct ExternCaCertificateValidation {
 
 #[derive(Debug, Clone, PartialEq)]
 struct NetworkSettings {
-    current_config: NetworkConfig,
-    remote_config: NetworkConfig,
+    current_config: NetworkDraft,
+    remote_config: NetworkDraft,
     raw_proxy_port: String,
     raw_bind_addr: String,
     raw_web_port: String,
@@ -212,7 +202,8 @@ impl NetworkSettings {
         self.current_config.clone() != self.remote_config
     }
     async fn save(&mut self) -> Result<(), ApiError> {
-        let body = serde_json::to_string(&self.current_config).unwrap();
+        let body =
+            serde_json::to_string(&UpdateNetworkRequest::from(&self.current_config)).unwrap();
         let req = gloo_net::http::Request::put("/api/settings/network")
             .header("Content-Type", "application/json")
             .body(body)
@@ -325,10 +316,12 @@ impl Component for GeneralSettings {
                 self.load_error = None;
                 let link = ctx.link().clone();
                 spawn_local(async move {
-                    link.send_message(match api::get_json("/api/settings/network").await {
-                        Ok(config) => Message::NetworkLoadSuccess(config),
-                        Err(error) => Message::LoadFailed(error),
-                    });
+                    link.send_message(
+                        match api::get_json::<NetworkResponse>("/api/settings/network").await {
+                            Ok(config) => Message::NetworkLoadSuccess(config.into()),
+                            Err(error) => Message::LoadFailed(error),
+                        },
+                    );
                 });
             }
             Message::LoadFailed(error) => {
@@ -367,11 +360,8 @@ impl Component for GeneralSettings {
                         }
                     }
                     if ca_config.dirty {
-                        match save_ca_certificate(
-                            &ca_config.ca_cert_pem,
-                            &ca_config.private_key_pem,
-                        )
-                        .await
+                        match save_ca_certificate(ca_config.ca_cert_pem, ca_config.private_key_pem)
+                            .await
                         {
                             Ok(_) => link.send_message(Message::CaSaveSuccess),
                             Err(err) => {
@@ -470,7 +460,7 @@ impl Component for GeneralSettings {
             }
             Message::UpdateDohMode(value) => {
                 if let Some(ref mut network_settings) = self.network_settings {
-                    network_settings.current_config.doh.mode = DohMode::from_value(&value);
+                    network_settings.current_config.doh.mode = doh_mode(&value);
                 }
             }
             Message::UpdateDohUpstream(value) => {
@@ -678,7 +668,7 @@ impl Component for GeneralSettings {
                                     ) }
                                     { render_select_setting(
                                         "DoH handling",
-                                        network_settings.current_config.doh.mode.as_value(),
+                                        doh_mode_value(network_settings.current_config.doh.mode),
                                         &[
                                             ("off", "Off — leave DoH untouched"),
                                             ("block", "Block — refuse DoH (clients fall back to system DNS)"),

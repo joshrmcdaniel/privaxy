@@ -4,6 +4,7 @@ use crate::logging::LogHandle;
 use crate::web_gui::with_configuration_save_lock;
 use crate::web_gui::with_configuration_updater_sender;
 use crate::web_gui::with_notify_reload;
+use privaxy_types::settings::DebugSettings;
 use std::convert::Infallible;
 use std::sync::Arc;
 use tokio::sync::mpsc::Sender;
@@ -11,6 +12,28 @@ use tokio::sync::Notify;
 use warp::filters::BoxedFilter;
 use warp::http::Response;
 use warp::Filter as RouteFilter;
+
+impl From<DebugConfig> for DebugSettings {
+    fn from(value: DebugConfig) -> Self {
+        Self {
+            scriptlet_console_logging: value.scriptlet_console_logging,
+            log_level: value.log_level,
+            log_excluded_domains: value.log_excluded_domains,
+            log_excluded_messages: value.log_excluded_messages,
+        }
+    }
+}
+
+impl From<DebugSettings> for DebugConfig {
+    fn from(value: DebugSettings) -> Self {
+        Self {
+            scriptlet_console_logging: value.scriptlet_console_logging,
+            log_level: value.log_level,
+            log_excluded_domains: value.log_excluded_domains,
+            log_excluded_messages: value.log_excluded_messages,
+        }
+    }
+}
 
 fn with_log_handle(
     log_handle: LogHandle,
@@ -27,16 +50,19 @@ async fn get_debug_settings() -> Result<Box<dyn warp::Reply>, Infallible> {
             return Ok(Box::new(get_error_response(err)));
         }
     };
-    Ok(Box::new(warp::reply::json(&configuration.debug)))
+    Ok(Box::new(warp::reply::json(&DebugSettings::from(
+        configuration.debug,
+    ))))
 }
 
 async fn put_debug_settings(
-    debug_settings: DebugConfig,
+    debug_settings: DebugSettings,
     configuration_updater_sender: Sender<Configuration>,
     configuration_save_lock: Arc<tokio::sync::Mutex<()>>,
     notify_reload: Arc<Notify>,
     log_handle: LogHandle,
 ) -> Result<Box<dyn warp::Reply>, Infallible> {
+    let debug_settings = DebugConfig::from(debug_settings);
     if let Err(message) = debug_settings.validate() {
         return Ok(crate::web_gui::json_status(
             http::StatusCode::UNPROCESSABLE_ENTITY,

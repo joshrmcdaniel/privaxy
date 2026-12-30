@@ -2098,6 +2098,7 @@ dependencies = [
  "once_cell",
  "openssl",
  "portable-atomic",
+ "privaxy-types",
  "redb",
  "regex",
  "reqwest",
@@ -2114,6 +2115,7 @@ dependencies = [
  "tokio",
  "tokio-rustls",
  "tokio-stream",
+ "tokio-tungstenite",
  "tokio-util",
  "toml",
  "tower-service",
@@ -2121,6 +2123,18 @@ dependencies = [
  "url",
  "warp",
  "wildmatch",
+]
+
+[[package]]
+name = "privaxy-types"
+version = "0.1.0"
+dependencies = [
+ "log",
+ "serde",
+ "serde-tuple-vec-map",
+ "serde_json",
+ "serde_with",
+ "url",
 ]
 
 [[package]]
@@ -3439,12 +3453,12 @@ dependencies = [
  "js-sys",
  "log",
  "num-format",
+ "privaxy-types",
  "readonly",
  "regex",
  "serde",
- "serde-tuple-vec-map",
  "serde_json",
- "serde_with",
+ "serde_urlencoded",
  "thiserror 2.0.27",
  "url",
  "wasm-bindgen",

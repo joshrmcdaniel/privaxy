@@ -1,88 +1,19 @@
 use crate::userscript_edit::UserScriptEditModal;
 use crate::{failure_banner, submit_banner, ApiError};
 use gloo_net::http::Request;
-use serde::{Deserialize, Serialize};
+use privaxy_types::userscripts::{
+    AddUserScriptRequest, RefreshOutcome, RefreshUserScriptRequest, RefreshUserScriptResponse,
+    UpdateUserScriptEngineRequest, UpdateUserScriptStatusRequest, UserScriptResponse,
+    UserScriptsResponse,
+};
 use wasm_bindgen_futures::spawn_local;
 use web_sys::{HtmlInputElement, HtmlTextAreaElement};
 use yew::prelude::*;
 use yew::{html, Component, Context, Html};
 
-/// One installed userscript, as served by `GET /api/userscripts`.
-#[derive(Debug, Clone, Deserialize, PartialEq, Eq)]
-pub struct UserScript {
-    pub enabled: bool,
-    pub title: String,
-    pub file_name: String,
-    pub url: Option<String>,
-    pub version: Option<String>,
-    pub description: Option<String>,
-    pub run_at: Option<String>,
-    pub matches: Vec<String>,
-    pub grants: Vec<String>,
-    pub no_frames: bool,
-    /// Set when the stored body cannot be read or no longer parses; such a
-    /// script is skipped at injection time.
-    pub error: Option<String>,
-    /// Non-fatal problems, e.g. a `@require` library that could not be fetched.
-    /// The script still runs, degraded.
-    #[serde(default)]
-    pub warnings: Vec<String>,
-}
-
-/// The `[userscripts]` configuration section, as served by the API.
-#[derive(Debug, Clone, Deserialize, PartialEq, Eq)]
-pub struct UserScriptsConfig {
-    pub enabled: bool,
-    #[serde(default)]
-    pub allow_private_network_requests: bool,
-    pub scripts: Vec<UserScript>,
-}
-
-/// Both fields optional so each toggle sends only what it changed.
-#[derive(Debug, Default, Serialize)]
-struct EngineSettingsRequest {
-    #[serde(skip_serializing_if = "Option::is_none")]
-    enabled: Option<bool>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    allow_private_network_requests: Option<bool>,
-}
-
-#[derive(Debug, Serialize)]
-struct StatusChangeRequest {
-    file_name: String,
-    enabled: bool,
-}
-
-#[derive(Debug, Serialize)]
-struct RefreshRequest {
-    /// Absent means "every URL-installed script".
-    #[serde(skip_serializing_if = "Option::is_none")]
-    file_name: Option<String>,
-}
-
-/// One entry of the refresh report.
-#[derive(Debug, Clone, Deserialize, PartialEq, Eq)]
-pub struct RefreshResult {
-    title: String,
-    outcome: String,
-    #[serde(default)]
-    version: Option<String>,
-    #[serde(default)]
-    error: Option<String>,
-}
-
-#[derive(Debug, Serialize)]
-struct AddUserScriptRequest {
-    #[serde(skip_serializing_if = "Option::is_none")]
-    body: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    url: Option<String>,
-    enabled: bool,
-}
-
 pub enum Message {
     Load,
-    Loaded(UserScriptsConfig),
+    Loaded(UserScriptsResponse),
     LoadFailed(String),
     ToggleEngine(bool),
     TogglePrivateNetwork(bool),
@@ -93,27 +24,27 @@ pub enum Message {
     AddBodyChanged(String),
     SubmitAdd,
     RefreshAll,
-    Refreshed(Vec<RefreshResult>),
+    Refreshed(Vec<RefreshUserScriptResponse>),
     Saved(&'static str),
     Failed(String),
     AckError,
     AckSaved,
-    OpenEdit(Box<UserScript>),
+    OpenEdit(Box<UserScriptResponse>),
     CloseEdit,
     EditCompleted,
 }
 
 pub struct UserScriptsPage {
-    config: Option<UserScriptsConfig>,
+    config: Option<UserScriptsResponse>,
     add_open: bool,
     add_url: String,
     add_body: String,
     submitting: bool,
     saved_message: Option<&'static str>,
     error: Option<String>,
-    editing: Option<UserScript>,
+    editing: Option<UserScriptResponse>,
     /// Per-script outcome of the last on-demand refresh.
-    refresh_report: Option<Vec<RefreshResult>>,
+    refresh_report: Option<Vec<RefreshUserScriptResponse>>,
 }
 
 impl Component for UserScriptsPage {
@@ -146,7 +77,7 @@ impl Component for UserScriptsPage {
                 spawn_local(async move {
                     match Request::get("/api/userscripts").send().await {
                         Ok(response) if response.ok() => {
-                            match response.json::<UserScriptsConfig>().await {
+                            match response.json::<UserScriptsResponse>().await {
                                 Ok(config) => link.send_message(Message::Loaded(config)),
                                 Err(err) => link.send_message(Message::LoadFailed(format!(
                                     "Unable to read the userscript list: {err}"
@@ -178,9 +109,9 @@ impl Component for UserScriptsPage {
                     config.enabled = enabled;
                 }
 
-                let body = serde_json::to_string(&EngineSettingsRequest {
+                let body = serde_json::to_string(&UpdateUserScriptEngineRequest {
                     enabled: Some(enabled),
-                    ..EngineSettingsRequest::default()
+                    ..UpdateUserScriptEngineRequest::default()
                 })
                 .unwrap();
                 self.send(
@@ -195,9 +126,9 @@ impl Component for UserScriptsPage {
                     config.allow_private_network_requests = allowed;
                 }
 
-                let body = serde_json::to_string(&EngineSettingsRequest {
+                let body = serde_json::to_string(&UpdateUserScriptEngineRequest {
                     allow_private_network_requests: Some(allowed),
-                    ..EngineSettingsRequest::default()
+                    ..UpdateUserScriptEngineRequest::default()
                 })
                 .unwrap();
                 self.send(
@@ -218,8 +149,11 @@ impl Component for UserScriptsPage {
                     }
                 }
 
-                let body = serde_json::to_string(&vec![StatusChangeRequest { file_name, enabled }])
-                    .unwrap();
+                let body = serde_json::to_string(&vec![UpdateUserScriptStatusRequest {
+                    file_name,
+                    enabled,
+                }])
+                .unwrap();
                 self.send(ctx, Request::put("/api/userscripts"), body, "Changes saved");
             }
             Message::OpenAdd => {
@@ -256,7 +190,8 @@ impl Component for UserScriptsPage {
                 );
             }
             Message::RefreshAll => {
-                let body = serde_json::to_string(&RefreshRequest { file_name: None }).unwrap();
+                let body =
+                    serde_json::to_string(&RefreshUserScriptRequest { file_name: None }).unwrap();
                 self.submitting = true;
                 self.error = None;
 
@@ -269,7 +204,7 @@ impl Component for UserScriptsPage {
                 spawn_local(async move {
                     match request.send().await {
                         Ok(response) if response.ok() => {
-                            match response.json::<Vec<RefreshResult>>().await {
+                            match response.json::<Vec<RefreshUserScriptResponse>>().await {
                                 Ok(results) => link.send_message(Message::Refreshed(results)),
                                 Err(err) => link.send_message(Message::Failed(format!(
                                     "Unable to read the refresh report: {err}"
@@ -453,7 +388,7 @@ impl UserScriptsPage {
         }
     }
 
-    fn render_engine_switch(&self, ctx: &Context<Self>, config: &UserScriptsConfig) -> Html {
+    fn render_engine_switch(&self, ctx: &Context<Self>, config: &UserScriptsResponse) -> Html {
         let on_toggle = ctx.link().callback(|event: MouseEvent| {
             let input: HtmlInputElement = event.target_unchecked_into();
             Message::ToggleEngine(input.checked())
@@ -495,7 +430,7 @@ impl UserScriptsPage {
     fn render_private_network_switch(
         &self,
         ctx: &Context<Self>,
-        config: &UserScriptsConfig,
+        config: &UserScriptsResponse,
     ) -> Html {
         let on_toggle = ctx.link().callback(|event: MouseEvent| {
             let input: HtmlInputElement = event.target_unchecked_into();
@@ -575,19 +510,16 @@ impl UserScriptsPage {
         html! {
             <div class="mt-2 mb-4 rounded-md bg-gray-50 border border-gray-200 p-3">
                 { for results.iter().map(|result| {
-                    let (classes, detail) = match result.outcome.as_str() {
-                        "updated" => (
+                    let (classes, detail) = match &result.outcome {
+                        RefreshOutcome::Updated {version} => (
                             "text-green-700",
-                            result.version.as_ref().map_or_else(
+                            version.as_ref().map_or_else(
                                 || "updated".to_string(),
                                 |version| format!("updated to {version}"),
                             ),
                         ),
-                        "already_current" => ("text-gray-500", "already up to date".to_string()),
-                        _ => (
-                            "text-red-600",
-                            result.error.clone().unwrap_or_else(|| "failed".to_string()),
-                        ),
+                        RefreshOutcome::AlreadyCurrent => ("text-gray-500", "already up to date".to_string()),
+                        RefreshOutcome::Failed {error} => ("text-red-600", error.clone()),
                     };
 
                     html! {
@@ -601,7 +533,7 @@ impl UserScriptsPage {
         }
     }
 
-    fn render_script_list(&self, ctx: &Context<Self>, config: &UserScriptsConfig) -> Html {
+    fn render_script_list(&self, ctx: &Context<Self>, config: &UserScriptsResponse) -> Html {
         if config.scripts.is_empty() {
             return html! {
                 <p class="mt-4 text-gray-500 text-sm">
@@ -617,7 +549,7 @@ impl UserScriptsPage {
         }
     }
 
-    fn render_script(&self, ctx: &Context<Self>, script: &UserScript) -> Html {
+    fn render_script(&self, ctx: &Context<Self>, script: &UserScriptResponse) -> Html {
         let file_name = script.file_name.clone();
         let enabled = script.enabled;
         let on_toggle = ctx

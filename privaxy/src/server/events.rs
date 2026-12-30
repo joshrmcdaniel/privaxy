@@ -1,16 +1,9 @@
 //! Live events produced by the proxy, independent of their subscribers.
 use chrono::{DateTime, Utc};
 use http::Request;
-use serde::Serialize;
 use tokio::sync::broadcast;
 
-#[derive(Debug, Serialize, Clone)]
-pub struct RequestEvent {
-    pub now: DateTime<Utc>,
-    pub method: String,
-    pub url: String,
-    pub is_request_blocked: bool,
-}
+pub type RequestEvent = privaxy_types::RequestEvent<DateTime<Utc>>;
 
 pub(crate) fn publish_request<B>(
     sender: &broadcast::Sender<RequestEvent>,

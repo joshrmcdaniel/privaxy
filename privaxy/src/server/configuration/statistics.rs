@@ -1,16 +1,7 @@
+pub use privaxy_types::statistics::StatisticsPrivacy;
+use privaxy_types::statistics::StatisticsSettings;
 use serde::{Deserialize, Serialize};
 use std::{collections::BTreeMap, net::IpAddr};
-
-/// These levels describe collected data, not just what the UI displays.
-#[derive(Debug, Clone, Copy, Default, Deserialize, Serialize, PartialEq, Eq, PartialOrd, Ord)]
-#[serde(rename_all = "snake_case")]
-pub enum StatisticsPrivacy {
-    Full,
-    HideDomains,
-    #[default]
-    HideDomainsAndClients,
-    Anonymous,
-}
 
 #[derive(Debug, Clone, Deserialize, Serialize, PartialEq, Eq)]
 #[serde(default, deny_unknown_fields)]
@@ -26,14 +17,34 @@ pub struct StatisticsConfig {
 
 impl Default for StatisticsConfig {
     fn default() -> Self {
+        StatisticsSettings::default().into()
+    }
+}
+
+impl From<StatisticsConfig> for StatisticsSettings {
+    fn from(value: StatisticsConfig) -> Self {
         Self {
-            enabled: false,
-            privacy: StatisticsPrivacy::default(),
-            retention_days: 7,
-            max_entries: 100_000,
-            excluded_domains: Vec::new(),
-            excluded_clients: Vec::new(),
-            client_names: BTreeMap::new(),
+            enabled: value.enabled,
+            privacy: value.privacy,
+            retention_days: value.retention_days,
+            max_entries: value.max_entries,
+            excluded_domains: value.excluded_domains,
+            excluded_clients: value.excluded_clients,
+            client_names: value.client_names,
+        }
+    }
+}
+
+impl From<StatisticsSettings> for StatisticsConfig {
+    fn from(value: StatisticsSettings) -> Self {
+        Self {
+            enabled: value.enabled,
+            privacy: value.privacy,
+            retention_days: value.retention_days,
+            max_entries: value.max_entries,
+            excluded_domains: value.excluded_domains,
+            excluded_clients: value.excluded_clients,
+            client_names: value.client_names,
         }
     }
 }

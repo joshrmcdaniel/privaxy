@@ -5,7 +5,9 @@ use crate::web_gui::auth::session::{
 use crate::web_gui::with_configuration_save_lock;
 use crate::web_gui::with_configuration_updater_sender;
 use crate::web_gui::ApiError;
-use serde::{Deserialize, Serialize};
+use privaxy_types::auth::{
+    ApiKeyResponse, AuthStatusResponse, ChangePasswordRequest, LoginRequest, SetupRequest,
+};
 use std::convert::Infallible;
 use std::sync::Arc;
 use tokio::sync::mpsc::Sender;
@@ -13,36 +15,6 @@ use tokio::sync::Mutex;
 use warp::filters::BoxedFilter;
 use warp::http::{Response, StatusCode};
 use warp::{Filter, Reply};
-
-#[derive(Debug, Deserialize)]
-pub struct LoginRequest {
-    pub username: String,
-    pub password: String,
-}
-
-#[derive(Debug, Deserialize)]
-pub struct SetupRequest {
-    pub username: String,
-    pub password: String,
-}
-
-#[derive(Debug, Deserialize)]
-pub struct ChangePasswordRequest {
-    pub current_password: String,
-    pub new_password: String,
-}
-
-#[derive(Debug, Serialize)]
-pub struct AuthStatusResponse {
-    pub authenticated: bool,
-    pub setup_required: bool,
-    pub username: Option<String>,
-}
-
-#[derive(Debug, Serialize)]
-pub struct ApiKeyResponse {
-    pub api_key: String,
-}
 
 pub fn create_routes(
     configuration_updater_sender: Sender<Configuration>,

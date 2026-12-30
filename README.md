@@ -261,10 +261,11 @@ still goes through the independent streaming injection pipeline. Upstream
 read failures during buffering return 502. After streaming starts, read or
 decoder failures abort the stream.
 
-Run `cargo test -p privaxy` for the loopback proxy tests. On Unix this also
-starts the binary with a temporary `PRIVAXY_BASE_PATH` and tests API updates,
-limit warnings and SIGHUP. The [patch notes](vendor/adblock/PRIVAXY.md)
-describe how to run the separate engine tests.
+Run `cargo test --locked -p privaxy -p privaxy-types` for the proxy tests and
+[shared API fixtures](privaxy-types/tests/contracts.rs). On Unix this also
+starts the binary with a temporary `PRIVAXY_BASE_PATH` and tests authenticated
+HTTP and WebSocket responses, API updates, limit warnings and SIGHUP. The
+[patch notes](vendor/adblock/PRIVAXY.md) describe the separate engine tests.
 
 ## Installation
 

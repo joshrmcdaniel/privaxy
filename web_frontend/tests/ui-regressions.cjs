@@ -290,6 +290,22 @@ test('general settings recover from non-JSON save errors', async f => {
     assert(await saveButton(f.page).isEnabled());
 });
 
+test('clearing the GUI URL sends an empty string and leaves other settings out of the update', async f => {
+    const network = { bind_addr: '127.0.0.1', proxy_port: 8100, web_port: 8200, tls: false, doh: { mode: 'off' } };
+    f.handlers.set('GET /api/settings/network', () => ({
+        ...network, gui_url: 'https://admin.example.test', pac_enabled: true, tls_key_path: 'web.key',
+    }));
+    await f.go('/settings/general');
+    const url = f.page.getByLabel('GUI URL');
+    await url.waitFor();
+    assert.equal(await url.inputValue(), 'https://admin.example.test');
+    await url.fill('');
+    await saveButton(f.page).click();
+    await eventually(() => f.calls.some(call => call.key === 'PUT /api/settings/network'), 'network settings not submitted');
+    const body = JSON.parse(f.calls.find(call => call.key === 'PUT /api/settings/network').body);
+    assert.deepEqual(body, { ...network, gui_url: '' });
+});
+
 test('failed automatic debug saves restore the confirmed value', async f => {
     f.handlers.set('PUT /api/settings/debug', async () => failure);
     await f.go('/settings/debug');
@@ -423,6 +439,10 @@ test('statistics require opt-in and preserve exclusions after a failed save', as
     await enabled.check();
     await f.page.getByLabel('Privacy level').selectOption('full');
     await f.page.getByLabel('Exclude domains from statistics and request logs').fill('Example.test\n*.PRIVATE.test');
+    await f.page.getByLabel('Exclude clients from statistics and request logs').fill('192.0.2.1\n2001:db8::1');
+    await f.page.getByRole('button', { name: 'Add client name' }).click();
+    await f.page.getByLabel('Client IP address').fill('2001:0db8::2');
+    await f.page.getByLabel('Client name', { exact: true }).fill('Laptop');
     f.handlers.set('PUT /api/settings/statistics', () => ({ status: 500, json: { error: 'disk full fixture' } }));
     await f.page.getByRole('button', { name: 'Save statistics settings' }).click();
     await f.page.getByRole('alert').filter({ hasText: 'disk full fixture' }).waitFor();
@@ -430,6 +450,8 @@ test('statistics require opt-in and preserve exclusions after a failed save', as
     assert(!(await f.page.getByRole('button', { name: 'Save statistics settings' }).isDisabled()));
     const body = JSON.parse(f.calls.find(call => call.key === 'PUT /api/settings/statistics').body);
     assert.deepEqual(body.excluded_domains, ['example.test', '*.private.test']);
+    assert.deepEqual(body.excluded_clients, ['192.0.2.1', '2001:db8::1']);
+    assert.deepEqual(body.client_names, { '2001:db8::2': 'Laptop' });
     assert.equal(body.enabled, true);
     assert.equal(body.privacy, 'full');
 });

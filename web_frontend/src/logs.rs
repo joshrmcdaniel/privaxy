@@ -1,6 +1,6 @@
 use crate::live_stream;
 use futures::future::AbortHandle;
-use serde::Deserialize;
+use privaxy_types::LogEvent;
 use web_sys::HtmlSelectElement;
 use yew::{html, Component, Context, Html, TargetCast};
 
@@ -8,27 +8,15 @@ use yew::{html, Component, Context, Html, TargetCast};
 /// a long-running session can't grow unbounded.
 const MAX_LOGS_SHOWN: usize = 1000;
 
-/// Mirrors the backend `logging::LogEntry`.
-#[derive(Deserialize, Clone, PartialEq)]
-pub struct LogEntry {
-    now: String,
-    level: String,
-    target: String,
-    message: String,
-}
-
-impl LogEntry {
-    /// Severity rank, lower is more severe. Unknown levels sort last so they
-    /// are only hidden by the most permissive ("All") filter.
-    fn severity(&self) -> u8 {
-        match self.level.as_str() {
-            "ERROR" => 0,
-            "WARN" => 1,
-            "INFO" => 2,
-            "DEBUG" => 3,
-            "TRACE" => 4,
-            _ => 5,
-        }
+/// Lower ranks are more severe. Only the "All" filter shows unknown levels.
+fn severity(level: &str) -> u8 {
+    match level {
+        "ERROR" => 0,
+        "WARN" => 1,
+        "INFO" => 2,
+        "DEBUG" => 3,
+        "TRACE" => 4,
+        _ => 5,
     }
 }
 
@@ -70,7 +58,7 @@ impl LevelFilter {
 }
 
 pub enum Message {
-    Received(LogEntry),
+    Received(LogEvent),
     Connection(bool),
     SetFilter(LevelFilter),
     TogglePause,
@@ -78,7 +66,7 @@ pub enum Message {
 }
 
 pub struct LogStream {
-    entries: Vec<LogEntry>,
+    entries: Vec<LogEvent>,
     filter: LevelFilter,
     paused: bool,
     connected: bool,
@@ -151,7 +139,7 @@ impl Component for LogStream {
         let visible = self
             .entries
             .iter()
-            .filter(|entry| entry.severity() <= max_rank);
+            .filter(|entry| severity(&entry.level) <= max_rank);
 
         let pause_label = if self.paused { "Resume" } else { "Pause" };
         let pause_classes = if self.paused {
@@ -217,7 +205,7 @@ impl Component for LogStream {
 }
 
 impl LogStream {
-    fn render_row(entry: &LogEntry) -> Html {
+    fn render_row(entry: &LogEvent) -> Html {
         let level_classes = match entry.level.as_str() {
             "ERROR" => "text-red-400",
             "WARN" => "text-yellow-400",

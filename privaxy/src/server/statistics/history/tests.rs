@@ -550,7 +550,7 @@ async fn retention_entry_cap_and_cursor_pagination_are_enforced() {
         .sender
         .send(Command::Event(
             generation,
-            Event::Request(RequestRecord {
+            Event::Request(CollectedRequest {
                 id: 0,
                 timestamp: now_ms() - 2 * DAY_MS,
                 domain: Some("old.example.test".into()),
@@ -583,7 +583,7 @@ async fn expiring_last_references_removes_values_and_indexes() {
             .sender
             .send(Command::Event(
                 generation,
-                Event::Request(RequestRecord {
+                Event::Request(CollectedRequest {
                     id: 0,
                     timestamp: now_ms() - 2 * DAY_MS,
                     domain: Some(domain.into()),
@@ -926,7 +926,7 @@ async fn migration_reduces_storage_for_repeated_identifiers() {
             let mut requests = tx.open_table(LEGACY_REQUESTS).unwrap();
             for offset in 0..count {
                 let id = timestamp * 1000 + offset;
-                let record = RequestRecord {
+                let record = CollectedRequest {
                     id,
                     timestamp,
                     domain: Some(format!("host-{}.example.test", offset % 100)),
@@ -1041,7 +1041,7 @@ fn disk_full_pauses_recording_and_preserves_committed_history() {
     };
     worker.open().unwrap();
     let event = || {
-        Event::Request(RequestRecord {
+        Event::Request(CollectedRequest {
             id: 0,
             timestamp: now_ms(),
             domain: Some("example.test".into()),

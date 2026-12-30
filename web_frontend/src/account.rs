@@ -1,22 +1,11 @@
 use gloo_net::http::Request;
-use serde::{Deserialize, Serialize};
+use privaxy_types::auth::{ApiKeyResponse, AuthStatusResponse, ChangePasswordRequest};
 use wasm_bindgen_futures::spawn_local;
 use web_sys::{HtmlInputElement, SubmitEvent};
 use yew::prelude::*;
 use yew::{html, Callback, Component, Context, Html};
 
-use crate::{api, auth::AuthStatus};
-
-#[derive(Serialize)]
-struct ChangePasswordPayload {
-    current_password: String,
-    new_password: String,
-}
-
-#[derive(Deserialize)]
-struct ApiKeyResponse {
-    api_key: String,
-}
+use crate::api;
 
 pub enum Message {
     StatusLoaded(Option<String>),
@@ -55,7 +44,7 @@ impl Component for AccountSettings {
         spawn_local(async move {
             match Request::get("/api/auth/status").send().await {
                 Ok(response) if response.ok() => {
-                    if let Ok(status) = response.json::<AuthStatus>().await {
+                    if let Ok(status) = response.json::<AuthStatusResponse>().await {
                         link.send_message(Message::StatusLoaded(status.username));
                     }
                 }
@@ -137,7 +126,7 @@ impl Component for AccountSettings {
                 self.password_submitting = true;
                 self.password_error = None;
                 let link = ctx.link().clone();
-                let payload = ChangePasswordPayload {
+                let payload = ChangePasswordRequest {
                     current_password: self.current_password.clone(),
                     new_password: self.new_password.clone(),
                 };
@@ -344,12 +333,8 @@ fn password_field(
 }
 
 async fn parse_error(response: gloo_net::http::Response) -> String {
-    #[derive(Deserialize)]
-    struct ApiError {
-        error: String,
-    }
     let status = response.status();
-    match response.json::<ApiError>().await {
+    match response.json::<crate::ApiError>().await {
         Ok(payload) => payload.error,
         Err(_) => format!("Request failed ({status})"),
     }

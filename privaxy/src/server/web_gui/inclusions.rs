@@ -1,15 +1,9 @@
 use super::{get_error_response, get_unprocessable_response};
 use crate::{configuration::Configuration, proxy::exclusions::LocalExclusionStore};
-use serde::{Deserialize, Serialize};
+use privaxy_types::InclusionSettings;
 use std::{convert::Infallible, sync::Arc};
 use tokio::sync::Mutex;
 use warp::{filters::BoxedFilter, http::StatusCode, Filter};
-
-#[derive(Deserialize, Serialize)]
-struct InclusionSettings {
-    include_only: bool,
-    inclusions: Vec<String>,
-}
 
 async fn get_inclusions() -> Result<Box<dyn warp::Reply>, Infallible> {
     match Configuration::read_from_home().await {

@@ -1,5 +1,5 @@
 [workspace]
-members = ["web_frontend", "privaxy"]
+members = ["web_frontend", "privaxy", "privaxy-types"]
 exclude = ["vendor/adblock"]
 resolver = "2"
 

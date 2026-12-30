@@ -1,7 +1,8 @@
 use super::{json_status, with_arc};
+use privaxy_types::version::{ReleaseInfo, UpdateCheckResponse, VersionResponse};
 use reqwest::Client;
 use semver::Version;
-use serde::{Deserialize, Serialize};
+use serde::Deserialize;
 use std::{
     convert::Infallible,
     sync::Arc,
@@ -16,26 +17,6 @@ const RELEASE_API: &str = "https://api.github.com/repos/joshrmcdaniel/privaxy/re
 const CACHE_DURATION: Duration = Duration::from_secs(3600);
 const ERROR_CACHE_DURATION: Duration = Duration::from_secs(60);
 
-#[derive(Serialize)]
-struct VersionInfo {
-    version: &'static str,
-    project_url: &'static str,
-}
-
-#[derive(Clone, Serialize)]
-struct ReleaseInfo {
-    version: String,
-    url: String,
-}
-
-#[derive(Clone, Serialize)]
-struct UpdateCheck {
-    current_version: &'static str,
-    latest_release: Option<ReleaseInfo>,
-    update_available: bool,
-    checked_at: i64,
-}
-
 #[derive(Deserialize)]
 struct GitHubRelease {
     tag_name: String,
@@ -44,7 +25,7 @@ struct GitHubRelease {
 }
 
 struct CachedCheck {
-    result: Result<UpdateCheck, String>,
+    result: Result<UpdateCheckResponse, String>,
     fetched_at: Instant,
 }
 
@@ -55,7 +36,7 @@ struct UpdateChecker {
 }
 
 impl UpdateChecker {
-    async fn check(&self) -> Result<UpdateCheck, String> {
+    async fn check(&self) -> Result<UpdateCheckResponse, String> {
         // Share both successful and failed checks across tabs. Holding this
         // lock also combines simultaneous requests into one bounded fetch.
         let mut cache = self.cache.lock().await;
@@ -77,7 +58,7 @@ impl UpdateChecker {
         result
     }
 
-    async fn fetch(&self) -> Result<UpdateCheck, String> {
+    async fn fetch(&self) -> Result<UpdateCheckResponse, String> {
         let response = self
             .client
             .get(RELEASE_API)
@@ -112,8 +93,8 @@ impl UpdateChecker {
             }
             None => (None, false),
         };
-        Ok(UpdateCheck {
-            current_version: VERSION,
+        Ok(UpdateCheckResponse {
+            current_version: VERSION.into(),
             latest_release,
             update_available,
             checked_at: chrono::Utc::now().timestamp(),
@@ -155,9 +136,9 @@ async fn check_update(checker: UpdateChecker) -> Result<Box<dyn Reply>, Infallib
 
 pub(super) fn version() -> impl Reply {
     warp::reply::with_header(
-        warp::reply::json(&VersionInfo {
-            version: VERSION,
-            project_url: PROJECT_URL,
+        warp::reply::json(&VersionResponse {
+            version: VERSION.into(),
+            project_url: PROJECT_URL.into(),
         }),
         "cache-control",
         "no-store",

@@ -6,7 +6,6 @@
 //! `GET /api/tls-failures` so the operator can exclude (or ignore) the hosts.
 
 use chrono::{DateTime, Utc};
-use serde::Serialize;
 use std::collections::BTreeSet;
 use std::sync::{Arc, Mutex};
 
@@ -14,21 +13,7 @@ use std::sync::{Arc, Mutex};
 /// evicted first once the bound is reached.
 const MAX_TRACKED_FAILURES: usize = 100;
 
-/// A single failing host, most recent failure details included.
-#[derive(Debug, Clone, Serialize)]
-pub struct TlsFailureEntry {
-    /// Sanitized, portless hostname the client tried to CONNECT to.
-    pub host: String,
-    /// When the host last failed a handshake (RFC 3339 via chrono's serde).
-    pub last_seen: DateTime<Utc>,
-    /// How many handshake failures have been observed for this host.
-    pub count: u64,
-    /// Whether the last failure looked like certificate pinning (the client
-    /// saw our interception certificate and hung up).
-    pub likely_pinning: bool,
-    /// The last handshake error, verbatim.
-    pub last_error: String,
-}
+pub type TlsFailureEntry = privaxy_types::TlsFailureResponse<DateTime<Utc>>;
 
 #[derive(Debug)]
 struct Inner {
