@@ -7,6 +7,7 @@ mod ca;
 mod filter;
 mod filter_failures;
 mod network;
+mod staged_file;
 mod statistics;
 mod updater;
 mod userscript;
@@ -16,6 +17,7 @@ pub use filter::*;
 pub use filter_failures::*;
 use futures::future::join_all;
 pub use network::*;
+pub(crate) use staged_file::StagedFile;
 pub use statistics::*;
 use std::env;
 use std::path::{Path, PathBuf};
@@ -154,8 +156,8 @@ pub enum PrivaxyError {
 
 impl Configuration {
     pub async fn read_from_home() -> ConfigurationResult<Self> {
-        let configuration_directory = get_base_directory().unwrap();
-        let configuration_file_path = get_config_file();
+        let configuration_directory = get_base_directory()?;
+        let configuration_file_path = configuration_directory.join(CONFIGURATION_FILE_NAME);
 
         if let Err(err) = fs::metadata(&configuration_directory).await {
             if err.kind() == std::io::ErrorKind::NotFound {
@@ -214,7 +216,8 @@ impl Configuration {
     }
 
     pub async fn save(&self) -> ConfigurationResult<()> {
-        let configuration_file_path = get_config_file();
+        let directory = get_base_directory()?;
+        let configuration_file_path = directory.join(CONFIGURATION_FILE_NAME);
 
         let configuration_serialized = toml::to_string_pretty(&self)?;
 
@@ -222,7 +225,7 @@ impl Configuration {
         // rename it over the target. This guarantees the live config is never
         // observed in a half-written state: readers see either the old file or
         // the fully-written new one, even if the process crashes mid-write.
-        let temp_file_path = get_base_directory()?.join(format!(
+        let temp_file_path = directory.join(format!(
             "{CONFIGURATION_FILE_NAME}.{}.tmp",
             generate_random_hex(8)
         ));
@@ -248,7 +251,7 @@ impl Configuration {
         Ok(())
     }
 
-    fn deserialize_lines<T>(lines: &str) -> T
+    pub(crate) fn deserialize_lines<T>(lines: &str) -> T
     where
         T: FromIterator<String>,
     {
@@ -331,35 +334,45 @@ impl Configuration {
         http_client: reqwest::Client,
         filter_failure_store: &FilterFailureStore,
     ) -> FilterRefreshResult {
-        log::debug!("Updating filters");
+        let (mut summary, downloads) = self.stage_filters(&http_client, filter_failure_store).await;
+        for download in downloads {
+            if let Err(err) = download.publish(filter_failure_store).await {
+                log::error!("{err}");
+                summary.updated -= 1;
+                summary.failed += 1;
+            }
+        }
+        summary
+    }
+
+    pub(crate) async fn stage_filters(
+        &mut self,
+        http_client: &reqwest::Client,
+        failures: &FilterFailureStore,
+    ) -> (FilterRefreshResult, Vec<FilterDownload>) {
         let mut summary = FilterRefreshResult::default();
-
-        let futures = self
-            .filters
-            .iter_mut()
-            .filter(|filter| filter.enabled)
-            .map(|filter| {
-                let http_client = http_client.clone();
-                async move {
-                    let result = filter.update(&http_client).await;
-                    (filter, result)
-                }
-            });
-
+        let mut downloads = Vec::new();
+        let futures = self.get_enabled_filters().map(|filter| async move {
+            let result = match get_filter(filter, http_client).await {
+                Ok(contents) => filter.stage_download(contents).await,
+                Err(err) => Err(err),
+            };
+            (filter, result)
+        });
         for (filter, result) in join_all(futures).await {
             match result {
-                Ok(_) => {
+                Ok(download) => {
                     summary.updated += 1;
-                    filter_failure_store.clear(&filter.file_name);
+                    downloads.push(download);
                 }
                 Err(err) => {
                     summary.failed += 1;
                     log::error!("Failed to update filter '{}': {err}", filter.title);
-                    filter_failure_store.record(filter, &err.to_string());
+                    failures.record(filter, &err.to_string());
                 }
             }
         }
-        summary
+        (summary, downloads)
     }
 
     pub async fn add_filter(
@@ -500,53 +513,11 @@ impl Configuration {
         &mut self,
         http_client: &reqwest::Client,
     ) -> Vec<UserScriptRefresh> {
-        let futures = self
-            .userscripts
-            .scripts
-            .iter_mut()
-            .filter(|script| script.enabled && script.url.is_some())
-            .map(|script| async move {
-                let result = script.update(http_client).await;
-                (script, result)
-            });
-
-        let mut outcomes = Vec::new();
-        for (script, result) in join_all(futures).await {
-            outcomes.push(match result {
-                Ok(UserScriptUpdate::Updated { version }) => {
-                    log::info!(
-                        "Updated userscript '{}'{}",
-                        script.title,
-                        version
-                            .as_deref()
-                            .map(|version| format!(" to {version}"))
-                            .unwrap_or_default()
-                    );
-                    UserScriptRefresh {
-                        file_name: script.file_name.clone(),
-                        title: script.title.clone(),
-                        outcome: RefreshOutcome::Updated { version },
-                    }
-                }
-                Ok(UserScriptUpdate::AlreadyCurrent) => UserScriptRefresh {
-                    file_name: script.file_name.clone(),
-                    title: script.title.clone(),
-                    outcome: RefreshOutcome::AlreadyCurrent,
-                },
-                Err(err) => {
-                    log::warn!("Failed to update userscript '{}': {err}", script.title);
-                    UserScriptRefresh {
-                        file_name: script.file_name.clone(),
-                        title: script.title.clone(),
-                        outcome: RefreshOutcome::Failed {
-                            error: err.to_string(),
-                        },
-                    }
-                }
-            });
-        }
-
-        outcomes
+        self.userscripts
+            .stage_updates(http_client, None)
+            .await
+            .publish(&mut self.userscripts)
+            .await
     }
 
     pub async fn set_network_settings(

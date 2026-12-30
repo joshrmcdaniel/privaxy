@@ -93,8 +93,13 @@ async fn web_precedes_filters_and_offline_boot_recovers() {
     let proxy = fixture.start(&mut cfg).await;
     let api = format!("http://127.0.0.1:{}/api/filters", cfg.network.web_port);
     wait_status(&proxy, &subscribed, 403).await;
+    // Both existing rules already match before the failed refresh. A rule
+    // added on disk identifies the swap and makes the next POST unambiguous.
+    cfg.custom_filters.push("/after-failure.js".into());
+    cfg.save().await.unwrap();
     refresh(&api).await;
     assert_eq!(failures(&api).await[0]["file_name"], "fixture.txt");
+    wait_status(&proxy, &format!("{url}/after-failure.js"), 403).await;
     wait_status(&proxy, &subscribed, 403).await;
     wait_status(&proxy, &custom, 403).await;
 
@@ -103,6 +108,34 @@ async fn web_precedes_filters_and_offline_boot_recovers() {
     wait_status(&proxy, &format!("{url}/updated.js"), 403).await;
     wait_status(&proxy, &subscribed, 200).await;
     assert!(failures(&api).await.is_empty());
+    fixture.stop().await;
+
+    // Change both the web port and the interception policy while the first
+    // engine is waiting on a cold list. The web rebind proves SIGHUP arrived.
+    let cold = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    cfg.filters[0].url = format!("http://{}/cold", cold.local_addr().unwrap())
+        .parse()
+        .unwrap();
+    cfg.filters[0].file_name = "cold.txt".into();
+    let proxy = fixture.start(&mut cfg).await;
+    let (download, _) = timeout(Duration::from_secs(5), cold.accept())
+        .await
+        .unwrap()
+        .unwrap();
+    let web = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    cfg.network.web_port = web.local_addr().unwrap().port();
+    cfg.exclusions.insert("127.0.0.1".into());
+    cfg.save().await.unwrap();
+    drop(web);
+    fixture.signal("-HUP");
+    wait_status(
+        &admin,
+        &format!("http://127.0.0.1:{}/", cfg.network.web_port),
+        200,
+    )
+    .await;
+    support::reply(download, "/cold.js").await;
+    wait_status(&proxy, &custom, 200).await;
     fixture.stop().await;
     online.abort();
 }

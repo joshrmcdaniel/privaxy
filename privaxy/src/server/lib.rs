@@ -10,6 +10,7 @@ mod events;
 mod filter_list;
 mod gui_url;
 pub mod logging;
+mod management;
 mod proxy;
 mod response_filter;
 mod runtime;
@@ -19,8 +20,11 @@ mod tls;
 mod web_gui;
 
 pub use events::RequestEvent;
+pub use management::{
+    FilterRefresh, ManagementError, PendingRebuild, PrivaxyHandle, SettingsChange,
+};
 pub use runtime::PrivaxyServer;
-pub use supervisor::{run, start_privaxy};
+pub use supervisor::{run, start_privaxy, start_with_handle};
 pub use tls::install_tls_provider;
 pub use web_gui::WEBAPP_FRONTEND_DIR;
 

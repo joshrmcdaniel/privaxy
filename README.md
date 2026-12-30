@@ -265,6 +265,12 @@ Run `cargo test --locked -p privaxy -p privaxy-types` for the proxy tests and
 [shared API fixtures](privaxy-types/tests/contracts.rs). On Unix this also
 starts the binary with a temporary `PRIVAXY_BASE_PATH` and tests authenticated
 HTTP and WebSocket responses, API updates, limit warnings and SIGHUP. The
+[management tests](privaxy/tests/handle.rs) also compare HTTP requests and
+direct calls through [`PrivaxyHandle`](privaxy/src/server/management/mod.rs)
+on the same server. A filter refresh returns HTTP 202 with the download
+counts. In-process callers can await `refresh.rebuild.wait()` to confirm the
+proxy installed the downloaded rules. A list disabled or removed during
+its download causes the receipt to report an application error. The
 [patch notes](vendor/adblock/PRIVAXY.md) describe the separate engine tests.
 
 ## Installation

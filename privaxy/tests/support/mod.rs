@@ -9,7 +9,8 @@ use std::{
     time::Duration,
 };
 use tokio::{
-    net::TcpListener,
+    io::{AsyncBufReadExt, AsyncWriteExt, BufReader},
+    net::{TcpListener, TcpStream},
     time::{sleep, timeout},
 };
 
@@ -131,4 +132,24 @@ pub async fn wait_status(client: &reqwest::Client, url: &str, expected: u16) {
     })
     .await
     .unwrap_or_else(|_| panic!("{url} never returned {expected}"));
+}
+
+#[allow(dead_code)]
+pub async fn reply(stream: TcpStream, rule: &str) {
+    let mut stream = BufReader::new(stream);
+    let mut line = String::new();
+    while line != "\r\n" {
+        line.clear();
+        assert_ne!(stream.read_line(&mut line).await.unwrap(), 0);
+    }
+    stream
+        .write_all(
+            format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nConnection: close\r\n\r\n{rule}\n"
+            )
+            .as_bytes(),
+        )
+        .await
+        .unwrap();
+    stream.shutdown().await.unwrap();
 }

@@ -1,6 +1,5 @@
 //! Compose the standard services and own the process signal handlers.
 use crate::cert::CertCache;
-use crate::configuration::Configuration;
 use crate::gui_url::WebGuiUrl;
 use crate::runtime::{bind_ip, initialize, Runtime, Startup};
 use crate::{proxy, web_gui, PrivaxyServer};
@@ -16,11 +15,22 @@ pub async fn run() -> Result<(), String> {
 /// Start the services in the background for callers using the original API.
 /// As before, the signal handler owns process termination in this mode.
 pub async fn start_privaxy() -> PrivaxyServer {
-    let startup = initialize().await.unwrap_or_else(|error| {
+    let runtime = start_background().await.unwrap_or_else(|error| {
         eprintln!("{error}");
         std::process::exit(1);
     });
-    let server = startup.runtime.server.clone();
+    runtime.server.clone()
+}
+
+/// Start the standard services with a typed in-process management interface.
+/// As with start_privaxy, the background supervisor owns process termination.
+pub async fn start_with_handle() -> Result<crate::PrivaxyHandle, String> {
+    Ok(crate::PrivaxyHandle::new(start_background().await?))
+}
+
+async fn start_background() -> Result<Arc<Runtime>, String> {
+    let startup = initialize().await?;
+    let runtime = startup.runtime.clone();
     tokio::spawn(async move {
         if let Err(error) = supervise(startup).await {
             log::error!("{error}");
@@ -28,7 +38,7 @@ pub async fn start_privaxy() -> PrivaxyServer {
         }
         std::process::exit(0);
     });
-    server
+    Ok(runtime)
 }
 
 async fn supervise(startup: Startup) -> Result<(), String> {
@@ -44,10 +54,12 @@ async fn supervise(startup: Startup) -> Result<(), String> {
         tokio::select! {
             _ = hup.recv() => {
                 log::info!("Received SIGHUP, reloading Privaxy");
-                runtime.reload.notify_waiters();
-                // File edits need the same filter rebuild as UI saves, but
-                // neither listener should have to wait for it.
-                tokio::spawn(reload_filters(runtime.clone()));
+                let handle = crate::PrivaxyHandle::new(runtime.clone());
+                tokio::spawn(async move {
+                    if let Err(error) = handle.reload().await {
+                        log::error!("Keeping previous filters on SIGHUP: {error}");
+                    }
+                });
             }
             _ = term.recv() => break Ok(()),
             _ = interrupt.recv() => break Ok(()),
@@ -69,30 +81,13 @@ async fn supervise(startup: Startup) -> Result<(), String> {
     result
 }
 
-async fn reload_filters(runtime: Arc<Runtime>) {
-    let server = &runtime.server;
-    let _guard = server.configuration_save_lock.lock().await;
-    match Configuration::read_from_home().await {
-        Ok(config) => {
-            if server
-                .configuration_updater_sender
-                .send(config)
-                .await
-                .is_err()
-            {
-                log::error!("Filter updater unavailable on SIGHUP");
-            }
-        }
-        Err(error) => log::error!("Keeping previous filters on SIGHUP: {error}"),
-    }
-}
-
 async fn run_proxy(startup: Startup) {
     let Startup {
         runtime,
         mut ca_certificate,
         ca_private_key,
         initial_filters_ready,
+        mut proxy_reload,
     } = startup;
     log::info!("Waiting for initial filter loading before starting the proxy");
     if initial_filters_ready.await.is_err() {
@@ -100,20 +95,27 @@ async fn run_proxy(startup: Startup) {
         return;
     }
     let mut cert_cache = CertCache::new(ca_certificate.clone(), ca_private_key);
-    let mut reload = runtime.reload.notified();
     let mut config = runtime.configuration().await;
     loop {
-        let ip = bind_ip(&config.network);
-        let address = SocketAddr::new(ip, config.network.proxy_port);
-        let gui = WebGuiUrl::from_network_config(&config.network, ip);
-        proxy::listener::serve(&runtime, &config, &cert_cache, address, Some(gui), reload).await;
-
-        // Register before reading so another change during a slow reload
-        // will wake the next listener generation, too.
-        reload = runtime.reload.notified();
-        let Some(updated) = runtime.reload_proxy_settings().await else {
-            continue;
-        };
+        let mut next = None;
+        if proxy_reload.has_changed().unwrap_or(false) {
+            // A reload arrived during startup, drain or certificate loading.
+            proxy_reload.borrow_and_update();
+            next = runtime.reload_proxy_settings().await;
+        } else {
+            let ip = bind_ip(&config.network);
+            let address = SocketAddr::new(ip, config.network.proxy_port);
+            let gui = WebGuiUrl::from_network_config(&config.network, ip);
+            // Keep accepting traffic while preparing settings. A slow script
+            // compilation must not strand the proxy between two listeners.
+            let prepare = async {
+                let _ = proxy_reload.changed().await;
+                next = runtime.reload_proxy_settings().await;
+            };
+            proxy::listener::serve(&runtime, &config, &cert_cache, address, Some(gui), prepare)
+                .await;
+        }
+        let Some(updated) = next else { continue };
         config = updated;
         // A broken CA edit must not discard a working certificate cache.
         match (
