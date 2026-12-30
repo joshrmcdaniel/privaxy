@@ -297,13 +297,30 @@ pub(crate) fn calc_filter_filename(filename: &str) -> String {
     format!("{}.txt", calculate_sha256_hex(filename))
 }
 
+/// The web form can use the original URL as a title. It can differ from the
+/// parsed URL, or still contain a private link after the URL was edited.
+pub fn filter_diagnostic_title<'a>(title: &'a str, source: &str) -> &'a str {
+    if title.contains("://")
+        || (!source.is_empty() && title.contains(source))
+        || Url::parse(title).is_ok_and(|url| matches!(url.scheme(), "http" | "https"))
+    {
+        "[redacted]"
+    } else {
+        title
+    }
+}
+
 impl Filter {
+    pub(super) fn diagnostic_title(&self) -> &str {
+        filter_diagnostic_title(&self.title, self.url.as_str())
+    }
+
     /// Keep the validated download private until its rebuild reaches the worker.
     pub(crate) async fn stage_download(
         &self,
         contents: String,
     ) -> super::ConfigurationResult<FilterDownload> {
-        let directory = get_filter_directory();
+        let directory = get_filter_directory()?;
         fs::create_dir_all(&directory).await?;
         let file = super::StagedFile::write(directory.join(&self.file_name), contents).await?;
         Ok(FilterDownload {
@@ -316,7 +333,7 @@ impl Filter {
         &mut self,
         http_client: &reqwest::Client,
     ) -> super::ConfigurationResult<String> {
-        self.update_in_directory(http_client, &get_filter_directory())
+        self.update_in_directory(http_client, &get_filter_directory()?)
             .await
     }
 
@@ -325,7 +342,7 @@ impl Filter {
         http_client: &reqwest::Client,
         filters_directory: &Path,
     ) -> super::ConfigurationResult<String> {
-        log::debug!("Updating filter: {}", self.title);
+        log::debug!("Updating filter: {}", self.diagnostic_title());
 
         fs::create_dir_all(filters_directory).await?;
 
@@ -343,7 +360,15 @@ impl Filter {
         &mut self,
         http_client: &reqwest::Client,
     ) -> super::ConfigurationResult<String> {
-        self.get_contents_in_directory(http_client, &get_filter_directory())
+        self.load_contents(http_client, None).await
+    }
+
+    async fn load_contents(
+        &mut self,
+        http_client: &reqwest::Client,
+        failures: Option<&super::FilterFailureStore>,
+    ) -> super::ConfigurationResult<String> {
+        self.get_contents_in_directory(http_client, &get_filter_directory()?, failures)
             .await
     }
 
@@ -351,6 +376,7 @@ impl Filter {
         &mut self,
         http_client: &reqwest::Client,
         filters_directory: &Path,
+        failures: Option<&super::FilterFailureStore>,
     ) -> super::ConfigurationResult<String> {
         let filter_path = filters_directory.join(&self.file_name);
         if let Some(contents) = self.read_valid_cache(&filter_path).await? {
@@ -369,7 +395,7 @@ impl Filter {
             if let Some(contents) = self.read_valid_cache(&alternate_path).await? {
                 log::warn!(
                     "Recovering filter '{}' from {}",
-                    self.title,
+                    self.diagnostic_title(),
                     alternate_path.display()
                 );
                 // A read-only cache must not stop us using the recovered rules.
@@ -383,8 +409,15 @@ impl Filter {
             }
         }
 
-        self.update_in_directory(http_client, filters_directory)
-            .await
+        // Only a successful download proves the source recovered. Reading
+        // either cached copy above must preserve the last refresh error.
+        let contents = self
+            .update_in_directory(http_client, filters_directory)
+            .await?;
+        if let Some(failures) = failures {
+            failures.clear(&self.file_name);
+        }
+        Ok(contents)
     }
 
     async fn read_valid_cache(&self, path: &Path) -> super::ConfigurationResult<Option<String>> {
@@ -420,7 +453,10 @@ impl FilterDownload {
     pub async fn publish(self, failures: &super::FilterFailureStore) -> Result<(), String> {
         if let Err(err) = self.file.publish().await {
             failures.record(&self.filter, &err.to_string());
-            return Err(format!("Unable to cache '{}': {err}", self.filter.title));
+            return Err(format!(
+                "Unable to cache '{}': {err}",
+                self.filter.diagnostic_title()
+            ));
         }
         failures.clear(&self.filter.file_name);
         Ok(())
@@ -438,27 +474,18 @@ impl std::fmt::Display for Filter {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         write!(
             f,
-            "Filter {{ enabled: {}, title: {}, group: {}, file_name: {}, url: {} }}",
+            "Filter {{ enabled: {}, title: {}, group: {}, file_name: {} }}",
             self.enabled,
-            self.title,
+            self.diagnostic_title(),
             self.group,
             self.file_name,
-            self.url.as_str()
         )
     }
 }
 
 impl std::fmt::Debug for Filter {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(
-            f,
-            "Filter {{ enabled: {}, title: {}, group: {}, file_name: {}, url: {} }}",
-            self.enabled,
-            self.title,
-            self.group,
-            self.file_name,
-            self.url.as_str()
-        )
+        std::fmt::Display::fmt(self, f)
     }
 }
 
@@ -505,7 +532,7 @@ fn validate_filter_content_type(
 
     Err(super::ConfigurationError::FilterValidationError(format!(
         "The URL for '{}' does not point to a filter list (expected a \"text/plain\" response, got \"{}\")",
-        filter.title,
+        filter.diagnostic_title(),
         if content_type.is_empty() {
             "no Content-Type"
         } else {
@@ -529,7 +556,10 @@ async fn validated_filter(filter: &Filter, contents: String) -> super::Configura
 /// Verifies at least one rule is present.
 fn validate_filter_rules(filter: &Filter, contents: &str) -> super::ConfigurationResult<()> {
     preprocess(contents).map_err(|error| {
-        super::ConfigurationError::FilterValidationError(format!("{}: {error}", filter.title))
+        super::ConfigurationError::FilterValidationError(format!(
+            "{}: {error}",
+            filter.diagnostic_title()
+        ))
     })?;
     // Validation also runs on cache hits. Stop at the first usable rule rather
     // than parsing every list twice before building the blocking engine.
@@ -554,7 +584,7 @@ fn validate_filter_rules(filter: &Filter, contents: &str) -> super::Configuratio
             .unwrap_or_default();
         return Err(super::ConfigurationError::FilterValidationError(format!(
             "Filter '{}' contains no parseable filter rules{reason}",
-            filter.title
+            filter.diagnostic_title()
         )));
     }
 
@@ -568,13 +598,13 @@ pub(crate) async fn get_filter(
     download::get_filter(filter, http_client).await
 }
 
-fn get_filter_directory() -> PathBuf {
+fn get_filter_directory() -> super::ConfigurationResult<PathBuf> {
     let filter_dir: PathBuf = match env::var("PRIVAXY_FILTER_PATH") {
         Ok(val) => PathBuf::from(&val),
         // Assume home directory
         Err(_) => PathBuf::from(FILTERS_DIRECTORY_NAME),
     };
-    super::get_base_directory().unwrap().join(filter_dir)
+    Ok(super::get_base_directory()?.join(filter_dir))
 }
 
 pub(crate) async fn get_filters_content(
@@ -591,14 +621,27 @@ pub(crate) async fn get_filters_content(
         .count();
     log::info!("Loading {enabled_count} enabled filter lists");
 
+    let duplicates = &configuration.duplicate_filter_names();
     let futures = configuration.get_enabled_filters().map(|filter| {
         // A receipt must cover the downloaded bytes even if the on-disk
         // cache changes while other subscriptions are still loading.
         let contents = refreshed.remove(&filter.file_name);
         async move {
+            // A shared cache cannot be attributed to either source or its
+            // permissions. Report the conflict like other unusable lists.
+            if duplicates.contains(&filter.file_name) {
+                return (
+                    filter,
+                    Err(super::ConfigurationError::DuplicateFilterFileName),
+                );
+            }
             let result = match contents {
                 Some(contents) => Ok(contents),
-                None => filter.get_contents(http_client).await,
+                None => {
+                    filter
+                        .load_contents(http_client, Some(filter_failure_store))
+                        .await
+                }
             };
             (filter, result)
         }
@@ -610,11 +653,11 @@ pub(crate) async fn get_filters_content(
             Ok(filter_content) => {
                 log::debug!(
                     "Loaded filter '{}': {} bytes",
-                    filter.title,
+                    filter.diagnostic_title(),
                     filter_content.len()
                 );
                 filters.push(FilterList {
-                    name: filter.title.clone(),
+                    name: filter.diagnostic_title().to_owned(),
                     contents: filter_content,
                     trusted: is_trusted_source(&filter.url),
                 });
@@ -622,11 +665,14 @@ pub(crate) async fn get_filters_content(
             // A fetch failure here includes a filter whose URL has stopped serving a
             // `text/plain` list (see `validate_filter_content_type`); we record it for the
             // web UI and drop it from the engine rather than aborting the whole rebuild.
-            // No entry is cleared on success: a filter can load fine from its on-disk
-            // copy while its URL is still failing to update.
             Err(err) => {
-                log::warn!("Unable to load filter '{}': {err}", filter.title);
-                filter_failure_store.record(filter, &err.to_string());
+                log::warn!(
+                    "Unable to load filter '{}': {err}",
+                    filter.diagnostic_title()
+                );
+                if !matches!(err, super::ConfigurationError::DuplicateFilterFileName) {
+                    filter_failure_store.record(filter, &err.to_string());
+                }
             }
         }
     }
@@ -812,7 +858,7 @@ mod tests {
                 fs::write(&path, bytes).await.unwrap();
             }
             let contents = filter
-                .get_contents_in_directory(&client, &cache.0)
+                .get_contents_in_directory(&client, &cache.0, None)
                 .await
                 .unwrap();
             assert_eq!(contents, rules);
@@ -833,7 +879,7 @@ mod tests {
             .unwrap();
         assert_eq!(
             filter
-                .get_contents_in_directory(&test_client(), &cache.0)
+                .get_contents_in_directory(&test_client(), &cache.0, None)
                 .await
                 .unwrap(),
             rules
@@ -850,7 +896,7 @@ mod tests {
             .await
             .unwrap();
         let error = filter
-            .get_contents_in_directory(&test_client(), &cache.0)
+            .get_contents_in_directory(&test_client(), &cache.0, None)
             .await
             .unwrap_err();
         assert!(matches!(

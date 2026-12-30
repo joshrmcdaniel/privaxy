@@ -7,6 +7,7 @@ use gloo_net::http::Request;
 use privaxy_types::filters::{
     FilterGroup, FilterRequest, FilterResponse, RefreshFiltersResponse, UpdateFilterStatusRequest,
 };
+use std::collections::HashSet;
 use url::Url;
 use wasm_bindgen_futures::spawn_local;
 use web_sys::{HtmlInputElement, HtmlSelectElement};
@@ -305,6 +306,7 @@ pub enum Message {
 
 pub struct Filters {
     filter_configuration: Option<Vec<FilterResponse>>,
+    conflicting_names: HashSet<String>,
     loading: bool,
     saving: bool,
     error: Option<String>,
@@ -344,6 +346,7 @@ impl Component for Filters {
 
         Self {
             filter_configuration: None,
+            conflicting_names: HashSet::new(),
             loading: true,
             saving: false,
             error: None,
@@ -359,6 +362,14 @@ impl Component for Filters {
     fn update(&mut self, ctx: &Context<Self>, msg: Self::Message) -> bool {
         match msg {
             Message::Display(remote) => {
+                // Disabled subscriptions also own their cache. A status change
+                // by filename is safe only when it identifies a single entry.
+                let mut seen = HashSet::new();
+                self.conflicting_names = remote
+                    .iter()
+                    .filter(|f| !seen.insert(&f.file_name))
+                    .map(|f| f.file_name.clone())
+                    .collect();
                 let mut draft = remote.clone();
                 // Adding, removing or editing a list must not discard pending
                 // checkbox changes elsewhere on this page.
@@ -367,6 +378,9 @@ impl Component for Filters {
                     &self.filter_configuration_before_changes,
                 ) {
                     for filter in &mut draft {
+                        if self.conflicting_names.contains(&filter.file_name) {
+                            continue;
+                        }
                         if let (Some(current), Some(saved)) = (
                             current.iter().find(|f| f.file_name == filter.file_name),
                             saved.iter().find(|f| f.file_name == filter.file_name),
@@ -413,6 +427,7 @@ impl Component for Filters {
                 self.changes_saved = false;
                 let request_body = submitted
                     .iter()
+                    .filter(|filter| !self.conflicting_names.contains(&filter.file_name))
                     .map(|filter| UpdateFilterStatusRequest {
                         enabled: filter.enabled,
                         file_name: filter.file_name.clone(),
@@ -515,6 +530,8 @@ impl Component for Filters {
         let save_callback = ctx.link().callback(|_| Message::Save);
         let edit_callback = ctx.link().callback(Message::OpenEdit);
         let render_category_filter = |filter: &FilterResponse| {
+            let shared = self.conflicting_names.contains(&filter.file_name);
+            let checkbox_id = (!shared).then(|| filter.file_name.clone());
             let filter_file_name = filter.file_name.clone();
             let filter_enabled = filter.enabled;
             let callback_clone = callback.clone();
@@ -524,7 +541,7 @@ impl Component for Filters {
             });
             // Built-in lists shipped with the package can only be toggled;
             // user-added lists also get an edit (rename/delete) button.
-            let edit_button = if filter.is_default {
+            let edit_button = if filter.is_default || shared {
                 html! {}
             } else {
                 let edit_callback = edit_callback.clone();
@@ -547,11 +564,14 @@ impl Component for Filters {
             html! {
             <div class="relative flex items-start py-4">
                 <div class="min-w-0 flex-1 text-sm">
-                    <label for={filter.file_name.clone()} class="select-none">{&filter.title}</label>
+                    <label for={checkbox_id.clone()} class="select-none">{&filter.title}</label>
+                    if shared {
+                        <div class="text-amber-700 break-all">{format!("Shared filename {}. Assign unique filenames in the configuration and reload Privaxy.", filter.file_name)}</div>
+                    }
                 </div>
                 <div class="ml-3 flex items-center h-5">
                     { edit_button }
-                    <input disabled={self.saving || self.loading || self.refreshing} id={filter.file_name.clone()} checked={filter.enabled} onchange={checkbox_callback} name={filter.file_name.clone()} type="checkbox"
+                    <input disabled={shared || self.saving || self.loading || self.refreshing} id={checkbox_id} checked={filter.enabled} onchange={checkbox_callback} name={filter.file_name.clone()} type="checkbox"
                         class="focus:ring-blue-500 h-4 w-4 text-blue-600 border-gray-300 rounded-sm" />
                 </div>
             </div>
@@ -658,6 +678,7 @@ impl Component for Filters {
                         <>
                             { title }
                             <FilterFailuresPanel on_changed={ctx.link().callback(|_| Message::Load)}
+                                conflicting_names={self.conflicting_names.clone()}
                                 refresh_trigger={self.refresh_generation} />
                             {success_banner}
                             {error_banner}

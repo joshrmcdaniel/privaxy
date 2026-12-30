@@ -3,6 +3,9 @@ mod dispatch;
 mod protocol;
 mod socket;
 
+pub use protocol::encode_request;
+pub use socket::socket_path;
+
 use crate::PrivaxyHandle;
 use dispatch::Output;
 use futures::StreamExt;

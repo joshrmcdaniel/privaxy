@@ -71,7 +71,7 @@ pub(super) async fn dispatch(h: &PrivaxyHandle, op: Operation) -> Result<Output,
         FilterStatus => success(h.filter_status()),
         FilterFailures => success(h.filter_failures()),
         SetFilterStatus(changes) => {
-            h.set_filter_status(changes).await?.wait().await?;
+            h.apply_filter_status(changes, true).await?.wait().await?;
             success(())
         }
         AddFilter(request) => {
@@ -84,6 +84,10 @@ pub(super) async fn dispatch(h: &PrivaxyHandle, op: Operation) -> Result<Output,
         }
         DeleteFilter(request) => {
             h.delete_filter(request).await?.wait().await?;
+            success(())
+        }
+        DeleteFilterByName(name) => {
+            h.delete_filter_by_name(&name).await?.wait().await?;
             success(())
         }
         RefreshFilters => {

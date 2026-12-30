@@ -36,6 +36,27 @@ struct FilterEdit<'a> {
     permit: RebuildPermit<'a>,
 }
 
+enum FilterKey<'a> {
+    Url(&'a url::Url),
+    FileName(&'a str),
+}
+
+impl FilterKey<'_> {
+    fn index(&self, filters: &[Filter]) -> Result<Option<usize>> {
+        let mut matches = filters.iter().enumerate().filter(|(_, filter)| match self {
+            Self::Url(url) => filter.url == **url,
+            Self::FileName(name) => filter.file_name == *name,
+        });
+        let index = matches.next().map(|(index, _)| index);
+        if matches.next().is_some() {
+            return Err(ManagementError::Conflict(
+                "Multiple filter lists match this identifier. No changes were made.".into(),
+            ));
+        }
+        Ok(index)
+    }
+}
+
 impl FilterEdit<'_> {
     // Submit before dropping the save lock. Queue capacity was reserved
     // before locking, so publication cannot block other settings operations.
@@ -62,17 +83,36 @@ impl FilterEdit<'_> {
     }
 }
 
-fn check_url(config: &Configuration, url: &url::Url, replacing: Option<&str>) -> Result<()> {
-    if config
-        .filters
-        .iter()
-        .any(|f| &f.url == url && Some(f.file_name.as_str()) != replacing)
-    {
-        return Err(ManagementError::Conflict(format!(
-            "Filter with URL {url} already exists"
-        )));
+fn check_subscription(
+    config: &Configuration,
+    filter: &Filter,
+    replacing: Option<usize>,
+) -> Result<()> {
+    for (index, existing) in config.filters.iter().enumerate() {
+        if Some(index) == replacing {
+            continue;
+        }
+        if existing.url == filter.url {
+            return Err(ManagementError::Conflict(
+                "A filter with this URL already exists".into(),
+            ));
+        }
+        // Manually edited subscriptions may keep an old URL's cache filename.
+        if existing.file_name == filter.file_name {
+            return Err(ManagementError::Conflict(
+                "Another filter already uses this filename".into(),
+            ));
+        }
     }
     Ok(())
+}
+
+fn replacement_index(config: &Configuration, old: &str, filter: &Filter) -> Result<usize> {
+    let index = FilterKey::FileName(old)
+        .index(&config.filters)?
+        .ok_or_else(|| ManagementError::Invalid(format!("no filter with file name {old}")))?;
+    check_subscription(config, filter, Some(index))?;
+    Ok(index)
 }
 
 fn filter_error(err: ConfigurationError) -> ManagementError {
@@ -141,23 +181,29 @@ impl PrivaxyHandle {
         &self,
         changes: Vec<UpdateFilterStatusRequest>,
     ) -> Result<PendingRebuild> {
+        // Preserve the existing HTTP behavior for stale browser snapshots.
+        self.apply_filter_status(changes, false).await
+    }
+
+    pub(crate) async fn apply_filter_status(
+        &self,
+        changes: Vec<UpdateFilterStatusRequest>,
+        require_all: bool,
+    ) -> Result<PendingRebuild> {
         let mut work = self.filter_edit().await?;
+        let filters = &mut work.edit.config.filters;
         for change in changes {
-            if let Some(filter) = work
-                .edit
-                .config
-                .filters
-                .iter_mut()
-                .find(|f| f.file_name == change.file_name)
-            {
-                filter.enabled = change.enabled;
+            if let Some(index) = FilterKey::FileName(&change.file_name).index(filters)? {
+                filters[index].enabled = change.enabled;
+            } else if require_all {
+                // The private edit has not been saved or queued yet.
+                return Err(ManagementError::Invalid("No such filter list".into()));
             }
         }
         work.commit().await
     }
 
     pub async fn add_filter(&self, request: FilterRequest) -> Result<PendingRebuild> {
-        check_url(&self.read().await?, &request.url, None)?;
         let mut filter = Filter {
             enabled: request.enabled,
             title: request.title,
@@ -167,6 +213,7 @@ impl PrivaxyHandle {
         };
         // Download before taking the lock, then merge into a fresh snapshot.
         // Preserve POST's 422 for invalid lists and 500 for fetch failures.
+        check_subscription(&self.read().await?, &filter, None)?;
         let contents = get_filter(&mut filter, &self.0.management_client)
             .await
             .map_err(|err| match err {
@@ -181,7 +228,7 @@ impl PrivaxyHandle {
             .await
             .map_err(ManagementError::Save)?;
         let mut work = self.filter_edit().await?;
-        check_url(&work.edit.config, &filter.url, None)?;
+        check_subscription(&work.edit.config, &filter, None)?;
         work.edit.config.filters.push(filter);
         work.edit.save().await?;
         work.queue(vec![download], None)
@@ -194,13 +241,6 @@ impl PrivaxyHandle {
                 "Built-in filter lists cannot be edited. Disable them instead.".into(),
             ));
         }
-        let before = self.read().await?;
-        check_url(&before, &request.url, Some(&old))?;
-        if !before.filters.iter().any(|f| f.file_name == old) {
-            return Err(ManagementError::Invalid(format!(
-                "no filter with file name {old}"
-            )));
-        }
         let mut filter = Filter {
             enabled: true,
             title: request.title,
@@ -208,6 +248,7 @@ impl PrivaxyHandle {
             file_name: calc_filter_filename(request.url.as_ref()),
             url: request.url,
         };
+        replacement_index(&self.read().await?, &old, &filter)?;
         let contents = get_filter(&mut filter, &self.0.management_client)
             .await
             .map_err(filter_error)?;
@@ -216,14 +257,8 @@ impl PrivaxyHandle {
             .await
             .map_err(ManagementError::Save)?;
         let mut work = self.filter_edit().await?;
-        check_url(&work.edit.config, &filter.url, Some(&old))?;
-        let current = work
-            .edit
-            .config
-            .filters
-            .iter_mut()
-            .find(|f| f.file_name == old)
-            .ok_or_else(|| ManagementError::Invalid(format!("no filter with file name {old}")))?;
+        let index = replacement_index(&work.edit.config, &old, &filter)?;
+        let current = &mut work.edit.config.filters[index];
         filter.enabled = current.enabled;
         *current = filter;
         work.edit.save().await?;
@@ -232,18 +267,39 @@ impl PrivaxyHandle {
     }
 
     pub async fn delete_filter(&self, request: FilterRequest) -> Result<PendingRebuild> {
+        self.remove_filter(FilterKey::Url(&request.url)).await
+    }
+
+    pub(crate) async fn delete_filter_by_name(&self, name: &str) -> Result<PendingRebuild> {
+        self.remove_filter(FilterKey::FileName(name)).await
+    }
+
+    async fn remove_filter(&self, target: FilterKey<'_>) -> Result<PendingRebuild> {
         let mut work = self.filter_edit().await?;
-        let defaults = DefaultFilters::new().file_names();
         let filters = &mut work.edit.config.filters;
-        if filters
-            .iter()
-            .any(|f| f.url == request.url && defaults.contains(&f.file_name))
-        {
-            return Err(ManagementError::Forbidden(
-                "Built-in filter lists cannot be removed. Disable them instead.".into(),
-            ));
+        if let Some(index) = target.index(filters)? {
+            // Even a unique URL can share its cache. Removing its owner could
+            // activate that owner's rules under the remaining URL's permissions.
+            if filters.iter().enumerate().any(|(other, filter)| {
+                other != index && filter.file_name == filters[index].file_name
+            }) {
+                return Err(ManagementError::Conflict(
+                    "Multiple filters share this cache. Assign unique filenames in the configuration and reload before removing a list.".into(),
+                ));
+            }
+            if DefaultFilters::new()
+                .file_names()
+                .contains(&filters[index].file_name)
+            {
+                return Err(ManagementError::Forbidden(
+                    "Built-in filter lists cannot be removed. Disable them instead.".into(),
+                ));
+            }
+            filters.remove(index);
+        } else if matches!(target, FilterKey::FileName(_)) {
+            // Preserve the idempotent HTTP delete by URL.
+            return Err(ManagementError::Invalid("No such filter list".into()));
         }
-        filters.retain(|f| f.url != request.url);
         work.edit.save().await?;
         self.0
             .server

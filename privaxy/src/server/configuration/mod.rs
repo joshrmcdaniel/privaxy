@@ -50,7 +50,7 @@ pub enum ConfigurationError {
     #[error("file system error: {0}")]
     FileSystemError(#[from] std::io::Error),
     #[error("HTTP request failed: {0}")]
-    UnableToRetrieveDefaultFilters(#[from] reqwest::Error),
+    UnableToRetrieveDefaultFilters(#[source] reqwest::Error),
     #[error("unable to decode filter bytes, bad utf8 data")]
     UnableToDecodeFilterbytes(#[from] std::str::Utf8Error),
     #[error("unable to decode pem data")]
@@ -59,12 +59,24 @@ pub enum ConfigurationError {
     FilterError(String),
     #[error("filter validation error: {0}")]
     FilterValidationError(String),
+    #[error("Duplicate filter filename in configuration")]
+    DuplicateFilterFileName,
     #[error("userscript error: {0}")]
     UserScript(#[from] UserScriptError),
     #[error("unable to fetch userscript: {0}")]
     UserScriptFetchError(String),
     #[error("no userscript with file name {0}")]
     UserScriptNotFound(String),
+    #[error("Duplicate userscript filename in configuration")]
+    DuplicateUserscriptFileName,
+}
+
+// Subscription URLs can carry access tokens. Strip them before an error
+// reaches logs, refresh outcomes or a management client.
+impl From<reqwest::Error> for ConfigurationError {
+    fn from(error: reqwest::Error) -> Self {
+        Self::UnableToRetrieveDefaultFilters(error.without_url())
+    }
 }
 
 #[derive(Debug, Clone, Deserialize, Serialize, PartialEq, Eq)]
@@ -154,7 +166,82 @@ pub enum PrivaxyError {
     ConfigurationError(#[from] ConfigurationError),
 }
 
+// Include disabled entries. They still own their on-disk cache or script body.
+fn duplicate_names<'a>(names: impl Iterator<Item = &'a str>) -> BTreeSet<String> {
+    let mut seen = BTreeSet::new();
+    names
+        .filter(|name| !seen.insert(*name))
+        .map(str::to_owned)
+        .collect()
+}
+
 impl Configuration {
+    pub(crate) fn duplicate_filter_names(&self) -> BTreeSet<String> {
+        duplicate_names(self.filters.iter().map(|f| f.file_name.as_str()))
+    }
+
+    fn decode(bytes: &[u8]) -> ConfigurationResult<Self> {
+        Ok(toml::from_str(std::str::from_utf8(bytes)?)?)
+    }
+
+    /// Inspect the saved configuration without first-run initialization, key
+    /// generation, migrations, downloads or opening the history database.
+    pub async fn check() -> Result<(), String> {
+        let path = get_base_directory()
+            .map_err(|err| err.to_string())?
+            .join(CONFIGURATION_FILE_NAME);
+        let bytes = fs::read(path)
+            .await
+            .map_err(|err| format!("Cannot read config: {err}"))?;
+        // TOML's Display includes the source line, which may contain credentials.
+        let config = Self::decode(&bytes).map_err(|err| match err {
+            ConfigurationError::DeserializeError(err) => match err.span() {
+                Some(span) => {
+                    let line = 1 + bytes[..span.start.min(bytes.len())]
+                        .iter()
+                        .filter(|&&b| b == b'\n')
+                        .count();
+                    format!("Invalid configuration at line {line}")
+                }
+                None => "Invalid configuration".into(),
+            },
+            _ => "Expected a UTF-8 configuration".into(),
+        })?;
+        config.network.validate().await.map_err(|err| match err {
+            ConfigurationError::NetworkConfigError(NetworkConfigError::BindAddressError(_)) => {
+                "Invalid network bind address".into()
+            }
+            _ => err.to_string(),
+        })?;
+        config.debug.validate()?;
+        config.statistics.validate()?;
+        if config.auth.username.is_some() != config.auth.password_hash.is_some() {
+            return Err("Account needs both username and password hash".into());
+        }
+        if config.filters.iter().any(|filter| {
+            Path::new(&filter.file_name).file_name() != Some(filter.file_name.as_ref())
+        }) {
+            return Err("Invalid filter filename".into());
+        }
+        if !config.duplicate_filter_names().is_empty() {
+            return Err(ConfigurationError::DuplicateFilterFileName.to_string());
+        }
+        if config
+            .userscripts
+            .scripts
+            .iter()
+            .any(|script| !userscript::is_valid_userscript_file_name(&script.file_name))
+        {
+            return Err("Invalid userscript filename".into());
+        }
+        if !config.userscripts.duplicate_names().is_empty() {
+            return Err(ConfigurationError::DuplicateUserscriptFileName.to_string());
+        }
+        config.ca.validate().await.map_err(|err| err.to_string())?;
+        crate::management::pac::PacStore::validate(&config, crate::runtime::bind_override()?)
+            .map_err(|err| err.to_string())
+    }
+
     pub async fn read_from_home() -> ConfigurationResult<Self> {
         let configuration_directory = get_base_directory()?;
         let configuration_file_path = configuration_directory.join(CONFIGURATION_FILE_NAME);
@@ -176,8 +263,7 @@ impl Configuration {
 
         match fs::read(&configuration_file_path).await {
             Ok(bytes) => {
-                let mut configuration: Configuration =
-                    toml::from_str(std::str::from_utf8(&bytes)?)?;
+                let mut configuration = Self::decode(&bytes)?;
                 let migrated_filters = migrate_ublock_sources(&mut configuration.filters);
                 if configuration.ensure_auth_keys() || migrated_filters {
                     configuration.save().await?;
@@ -290,6 +376,9 @@ impl Configuration {
         filter_file_name: &str,
         enabled: bool,
     ) -> ConfigurationResult<()> {
+        if self.duplicate_filter_names().contains(filter_file_name) {
+            return Err(ConfigurationError::DuplicateFilterFileName);
+        }
         let filter = self
             .filters
             .iter_mut()
@@ -316,6 +405,7 @@ impl Configuration {
         http_client: reqwest::Client,
         filter_failure_store: &FilterFailureStore,
     ) -> FilterRefreshResult {
+        filter_failure_store.begin_load(&self.filters);
         let (mut summary, downloads) = self.stage_filters(&http_client, filter_failure_store).await;
         for download in downloads {
             if let Err(err) = download.publish(filter_failure_store).await {
@@ -334,7 +424,11 @@ impl Configuration {
     ) -> (FilterRefreshResult, Vec<FilterDownload>) {
         let mut summary = FilterRefreshResult::default();
         let mut downloads = Vec::new();
+        let duplicates = &self.duplicate_filter_names();
         let futures = self.get_enabled_filters().map(|filter| async move {
+            if duplicates.contains(&filter.file_name) {
+                return (filter, Err(ConfigurationError::DuplicateFilterFileName));
+            }
             let result = match get_filter(filter, http_client).await {
                 Ok(contents) => filter.stage_download(contents).await,
                 Err(err) => Err(err),
@@ -347,9 +441,14 @@ impl Configuration {
                     summary.updated += 1;
                     downloads.push(download);
                 }
+                // Conflicts are tracked once per enabled entry at load time.
+                Err(ConfigurationError::DuplicateFilterFileName) => summary.failed += 1,
                 Err(err) => {
                     summary.failed += 1;
-                    log::error!("Failed to update filter '{}': {err}", filter.title);
+                    log::error!(
+                        "Failed to update filter '{}': {err}",
+                        filter.diagnostic_title()
+                    );
                     failures.record(filter, &err.to_string());
                 }
             }
@@ -362,6 +461,9 @@ impl Configuration {
         filter: &mut Filter,
         http_client: &reqwest::Client,
     ) -> ConfigurationResult<()> {
+        if self.filters.iter().any(|f| f.file_name == filter.file_name) {
+            return Err(ConfigurationError::DuplicateFilterFileName);
+        }
         match filter.update(http_client).await {
             Ok(_) => {
                 self.filters.push(filter.clone());
@@ -399,6 +501,11 @@ impl Configuration {
                 ConfigurationError::FilterError(format!("no filter with file name {old_file_name}"))
             })?;
 
+        if self.filters.iter().enumerate().any(|(i, f)| {
+            i != index && (f.file_name == old_file_name || f.file_name == filter.file_name)
+        }) {
+            return Err(ConfigurationError::DuplicateFilterFileName);
+        }
         filter.enabled = self.filters[index].enabled;
         filter.update(http_client).await?;
         self.filters[index] = filter.clone();
@@ -411,14 +518,8 @@ impl Configuration {
         file_name: &str,
         enabled: bool,
     ) -> ConfigurationResult<()> {
-        let script = self
-            .userscripts
-            .scripts
-            .iter_mut()
-            .find(|script| script.file_name == file_name)
-            .ok_or_else(|| ConfigurationError::UserScriptNotFound(file_name.to_string()))?;
-
-        script.enabled = enabled;
+        let index = self.userscripts.index(file_name)?;
+        self.userscripts.scripts[index].enabled = enabled;
 
         self.save().await
     }
@@ -433,6 +534,9 @@ impl Configuration {
         mut script: UserScript,
         body: &str,
     ) -> ConfigurationResult<UserScript> {
+        if self.userscripts.find(&script.file_name).is_some() {
+            return Err(ConfigurationError::DuplicateUserscriptFileName);
+        }
         let metadata = UserScriptMetadata::parse(body)?;
         script.title = metadata.name;
 
@@ -453,12 +557,8 @@ impl Configuration {
     ) -> ConfigurationResult<UserScript> {
         let metadata = UserScriptMetadata::parse(body)?;
 
-        let script = self
-            .userscripts
-            .scripts
-            .iter_mut()
-            .find(|script| script.file_name == file_name)
-            .ok_or_else(|| ConfigurationError::UserScriptNotFound(file_name.to_string()))?;
+        let index = self.userscripts.index(file_name)?;
+        let script = &mut self.userscripts.scripts[index];
 
         script.title = metadata.name;
         let script = script.clone();
@@ -471,13 +571,7 @@ impl Configuration {
 
     /// Uninstall a script, removing both its configuration entry and its body.
     pub async fn remove_userscript(&mut self, file_name: &str) -> ConfigurationResult<()> {
-        let index = self
-            .userscripts
-            .scripts
-            .iter()
-            .position(|script| script.file_name == file_name)
-            .ok_or_else(|| ConfigurationError::UserScriptNotFound(file_name.to_string()))?;
-
+        let index = self.userscripts.index(file_name)?;
         let script = self.userscripts.scripts.remove(index);
 
         self.save().await?;

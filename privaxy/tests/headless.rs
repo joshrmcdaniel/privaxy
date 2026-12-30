@@ -679,9 +679,10 @@ async fn private_control_and_proxy_only_daemon() {
     let (mut f, mut cfg) = Fixture::new().await;
     let empty = f.home.join("empty");
     fs::create_dir(&empty).unwrap();
-    for typo in ["--headles", "statuz", "status"] {
+    for typo in ["--headles", "statuz"] {
         must_fail(&f, typo, &empty, 2).await;
     }
+    must_fail(&f, "status", &empty, 3).await;
     assert_eq!(fs::read_dir(&empty).unwrap().count(), 0);
     let socket = f.socket();
     let dir = socket.parent().unwrap();

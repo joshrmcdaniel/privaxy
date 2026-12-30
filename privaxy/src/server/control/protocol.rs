@@ -69,21 +69,29 @@ impl Write for Frame {
     }
 }
 
-fn encode(reply: Reply<impl Serialize>, limit: usize) -> Result<Vec<u8>, Failure> {
+fn frame(value: &impl Serialize, limit: usize) -> Result<Vec<u8>, Failure> {
     let mut frame = Frame {
         bytes: Vec::new(),
         limit,
     };
-    serde_json::to_writer(
-        &mut frame,
+    serde_json::to_writer(&mut frame, value).map_err(|_| TOO_LARGE)?;
+    frame.write_all(b"\n").map_err(|_| TOO_LARGE)?;
+    Ok(frame.bytes)
+}
+
+/// Apply the same allocation and wire limits to the local client's requests.
+pub fn encode_request(request: &Request) -> Result<Vec<u8>, &'static str> {
+    frame(request, MAX_FRAME).map_err(|error| error.1)
+}
+
+fn encode(reply: Reply<impl Serialize>, limit: usize) -> Result<Vec<u8>, Failure> {
+    frame(
         &Response {
             version: VERSION,
             reply,
         },
+        limit,
     )
-    .map_err(|_| TOO_LARGE)?;
-    frame.write_all(b"\n").map_err(|_| TOO_LARGE)?;
-    Ok(frame.bytes)
 }
 
 pub(super) fn error(code: &str, message: &str) -> Vec<u8> {

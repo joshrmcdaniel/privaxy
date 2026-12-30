@@ -82,7 +82,7 @@ pub enum UserScriptError {
 /// through the configuration, but that invariant lives in the callers; this one
 /// lives next to the `join` it protects, where a later refactor cannot lose it.
 /// No traversal sequence, path separator or absolute path can satisfy this shape.
-fn is_valid_userscript_file_name(file_name: &str) -> bool {
+pub(super) fn is_valid_userscript_file_name(file_name: &str) -> bool {
     match file_name.strip_suffix(".user.js") {
         Some(stem) => stem.len() == 64 && stem.bytes().all(|byte| byte.is_ascii_hexdigit()),
         None => false,
@@ -130,6 +130,26 @@ impl Default for UserScriptsConfig {
 }
 
 impl UserScriptsConfig {
+    pub(crate) fn duplicate_names(&self) -> std::collections::BTreeSet<String> {
+        super::duplicate_names(self.scripts.iter().map(|script| script.file_name.as_str()))
+    }
+
+    /// A filename identifies one body. Never edit the first of multiple owners.
+    pub(crate) fn index(&self, file_name: &str) -> ConfigurationResult<usize> {
+        let mut matches = self
+            .scripts
+            .iter()
+            .enumerate()
+            .filter(|(_, script)| script.file_name == file_name);
+        let (index, _) = matches
+            .next()
+            .ok_or_else(|| super::ConfigurationError::UserScriptNotFound(file_name.to_owned()))?;
+        if matches.next().is_some() {
+            return Err(super::ConfigurationError::DuplicateUserscriptFileName);
+        }
+        Ok(index)
+    }
+
     /// The scripts eligible for injection: every enabled script, or none at all
     /// when the master switch is off.
     pub fn active_scripts(&self) -> impl Iterator<Item = &UserScript> {
@@ -337,6 +357,7 @@ impl UserScriptsConfig {
         client: &reqwest::Client,
         only: Option<&str>,
     ) -> ScriptUpdates {
+        let duplicates = &self.duplicate_names();
         let jobs = self
             .scripts
             .iter()
@@ -345,7 +366,14 @@ impl UserScriptsConfig {
                 Some(file) => script.file_name == file,
                 None => script.enabled && script.url.is_some(),
             })
-            .map(|(index, script)| async move { (index, script.stage_update(client).await) });
+            .map(|(index, script)| async move {
+                let update = if duplicates.contains(&script.file_name) {
+                    Err(super::ConfigurationError::DuplicateUserscriptFileName)
+                } else {
+                    script.stage_update(client).await
+                };
+                (index, update)
+            });
         ScriptUpdates(futures::future::join_all(jobs).await)
     }
 }
@@ -458,8 +486,7 @@ pub(crate) async fn fetch_userscript(
 
     if !response.status().is_success() {
         return Err(super::ConfigurationError::UserScriptFetchError(format!(
-            "{} returned {}",
-            url,
+            "Userscript server returned {}",
             response.status()
         )));
     }

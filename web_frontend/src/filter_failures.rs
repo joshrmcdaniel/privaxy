@@ -25,6 +25,7 @@ pub struct Props {
     /// Emitted after a successful edit, removal or disable, so the
     /// surrounding page can reload its filter list.
     pub on_changed: Callback<()>,
+    pub conflicting_names: HashSet<String>,
     /// Reload after a manual list refresh without discarding an open editor.
     #[prop_or_default]
     pub refresh_trigger: u64,
@@ -37,7 +38,7 @@ pub enum Message {
     OpenEdit(FilterFailureResponse),
     CloseEdit,
     EditCompleted,
-    Remove(String),
+    Remove(FilterFailureResponse),
     Disable(String),
     ActionSucceeded(String),
     ActionFailed(String, String),
@@ -65,7 +66,7 @@ impl Component for FilterFailuresPanel {
             self.refresh_generation += 1;
             ctx.link().send_message(Message::Refresh);
         }
-        false
+        ctx.props().conflicting_names != old_props.conflicting_names
     }
 
     fn create(ctx: &Context<Self>) -> Self {
@@ -146,14 +147,10 @@ impl Component for FilterFailuresPanel {
                 }
                 true
             }
-            Message::Remove(file_name) => {
-                let Some(failure) = self
-                    .failures
-                    .iter()
-                    .find(|failure| failure.file_name == file_name)
-                else {
-                    return false;
-                };
+            Message::Remove(failure) => {
+                // The delete endpoint uses the URL. A configuration conflict
+                // can produce several rows with the same local filename.
+                let file_name = failure.file_name;
                 let url = match Url::parse(&failure.url) {
                     Ok(url) => url,
                     Err(err) => {
@@ -161,7 +158,7 @@ impl Component for FilterFailuresPanel {
                         return true;
                     }
                 };
-                let request_body = FilterRequest::new(failure.title.clone(), failure.group, url);
+                let request_body = FilterRequest::new(failure.title, failure.group, url);
                 if !self.in_flight.insert(file_name.clone()) {
                     return false;
                 }
@@ -265,9 +262,9 @@ impl Component for FilterFailuresPanel {
                         <h2 class="ml-2 text-lg font-medium text-red-800">{heading}</h2>
                     </div>
                     <p class="mt-2 text-sm text-red-700">
-                        {"These lists could not be downloaded or no longer serve valid filter rules. \
-                          Their previously downloaded rules stay active if a copy exists, but they will not receive updates. \
-                          Edit an entry to fix its URL, or remove it. Built-in lists can only be disabled."}
+                        {"If a download fails, Privaxy keeps using a valid cached copy when available. \
+                          Lists that share a filename are skipped until each has a unique filename. \
+                          You can edit or remove custom lists and disable built-in lists."}
                     </p>
                     { failure_banner }
                     <div class="mt-4 flex flex-col">
@@ -321,7 +318,9 @@ impl FilterFailuresPanel {
             }
         };
 
-        let actions = if failure.is_default {
+        let actions = if ctx.props().conflicting_names.contains(&failure.file_name) {
+            html! { <span>{"Correct the shared filename in the configuration and reload Privaxy."}</span> }
+        } else if failure.is_default {
             // Built-in lists cannot be edited or removed (the backend
             // refuses); disabling resolves the failure until the package
             // ships a fixed URL.
@@ -347,9 +346,9 @@ impl FilterFailuresPanel {
                     .callback(move |_| Message::OpenEdit(failure.clone()))
             };
             let on_remove = {
-                let file_name = failure.file_name.clone();
+                let failure = failure.clone();
                 ctx.link()
-                    .callback(move |_| Message::Remove(file_name.clone()))
+                    .callback(move |_| Message::Remove(failure.clone()))
             };
             html! {
                 <div class="flex space-x-2">

@@ -39,7 +39,8 @@ impl Drop for BoundPath {
     }
 }
 
-fn socket_path() -> PathBuf {
+/// Resolve the daemon's socket name without opening or creating anything.
+pub fn socket_path() -> PathBuf {
     if let Some(path) = env::var_os("PRIVAXY_CONTROL_SOCKET") {
         return path.into();
     }

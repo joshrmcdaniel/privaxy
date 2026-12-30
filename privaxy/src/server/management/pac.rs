@@ -164,10 +164,23 @@ impl PacStore {
     }
 
     pub(super) fn prepare_checked(&self, cfg: &Configuration) -> Result<Snapshot> {
+        Self::build(cfg, self.bind_override, self.hosting(&cfg.network))
+    }
+
+    /// Check the configured mode even if a running headless instance would
+    /// leave web hosting inactive. Inspection never publishes a snapshot.
+    pub(crate) fn validate(cfg: &Configuration, bind_override: Option<IpAddr>) -> Result<()> {
+        Self::build(cfg, bind_override, cfg.network.pac_enabled).map(drop)
+    }
+
+    fn build(
+        cfg: &Configuration,
+        bind_override: Option<IpAddr>,
+        hosting: bool,
+    ) -> Result<Snapshot> {
         let network = &cfg.network;
-        let mut next = Snapshot::inactive(network, self.bind_override);
+        let mut next = Snapshot::inactive(network, bind_override);
         let proxy = network.pac_serve_mode == PacServeMode::Proxy;
-        let hosting = self.hosting(network);
         let ip = next.address.ip();
         for value in &network.pac_allowed_clients {
             let net = value

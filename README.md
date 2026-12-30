@@ -26,6 +26,10 @@ features, dependency updates, an improved UI, and server-friendly configuration 
   - [Docker](#docker)
   - [From source](#from-source)
   - [Docker Compose](#docker-compose)
+- [Headless operation](#headless-operation)
+  - [Local administration](#local-administration)
+  - [CLI reference and automation](docs/cli.md)
+  - [PAC and WPAD on the proxy port](#pac-and-wpad-on-the-proxy-port)
 - [Setup](#setup)
   - [First-run web UI](#1-first-run-web-ui)
   - [Install the root CA on your client devices](#2-install-the-root-ca-on-your-client-devices)
@@ -320,7 +324,9 @@ cd ..
 cargo build --release
 ```
 
-**The frontend must be built before the backend — the server embeds `web_frontend/dist/` via `include_dir!` and won't compile without it.**
+Build the frontend first for the standard binary. The default `web` feature
+embeds `web_frontend/dist/`. For a [headless-only build](#headless-operation),
+skip the frontend steps.
 
 Build requirements:
 
@@ -358,6 +364,133 @@ recreate the service.
 docker compose pull privaxy
 docker compose up -d privaxy
 ```
+
+## Headless operation
+
+The standard binary starts the proxy on port 8100 and the web UI and API on
+8200 by default. Run `privaxy --headless` to open only the proxy TCP listener.
+This skips web TLS setup, WebSockets and links to the UI on proxy error pages.
+HTTPS filtering and userscripts still work. Keep the proxy on a trusted network.
+For a local trial, bind to loopback and use a private configuration directory.
+
+```sh
+export PRIVAXY_BASE_PATH="$(mktemp -d)"
+PRIVAXY_IP_ADDRESS=127.0.0.1 privaxy --headless
+```
+
+Check that your package or image includes headless support first. Older
+builds ignore arguments and can open the web listener even with `--headless`.
+Builds with this feature report `web + headless` or `headless only` with
+`--version`. In Docker, append `--headless` after the image name and omit
+the web port mapping. For Compose, use `command: ["--headless"]`.
+
+For a smaller binary without Warp, the web API or the embedded UI, run
+
+```sh
+cargo build --release -p privaxy --no-default-features
+target/release/privaxy
+```
+
+This build always runs headless. It needs neither Trunk nor a WASM target.
+Both builds use Node.js to preprocess blocking scriptlets unless
+`privaxy/prebuilt/scriptlets-resources.json` is supplied at build time.
+The builds share the same TOML file, CA, account, filters and statistics
+settings. The file is `$PRIVAXY_BASE_PATH/config`, normally `/etc/privaxy/config`
+or `/conf/config` in Docker. SIGHUP reloads settings. Restart to switch modes.
+
+### Local administration
+
+Both modes use a Unix socket. The systemd unit and container provide
+`/run/privaxy/control.sock`. For manual instances with `PRIVAXY_BASE_PATH`
+set, the default becomes `$PRIVAXY_BASE_PATH/run/control.sock`.
+`PRIVAXY_CONTROL_SOCKET` overrides either path. Use a dedicated directory
+owned by the service user with mode `0700`. The socket defaults to `0600`.
+Headless startup fails if local control is unavailable. A web-enabled
+instance can continue with a warning if the directory is unavailable or the
+automatically generated socket path is too long. In that case, choose a shorter
+private path with `PRIVAXY_CONTROL_SOCKET`. A live socket collision stops
+startup in either mode.
+
+**Access grants full administration**, including credentials and CA replacement.
+For a trusted administrator group, set `PRIVAXY_CONTROL_GID` to its numeric
+ID. Give the directory that group and mode `0710` or `0750`, and ensure the
+daemon can assign that group. The socket then uses `0660`. Keep this
+directory separate from configuration files. Never forward the socket to TCP.
+
+Run commands in a second shell as an authorized user. For a manual instance,
+use the same `PRIVAXY_BASE_PATH` or set `PRIVAXY_CONTROL_SOCKET` explicitly.
+Both builds include the [same CLI commands](docs/cli.md). Management
+commands exit if the daemon is unavailable. Only `config check` reads the
+saved configuration offline.
+
+```sh
+privaxy status --json
+privaxy ca export > privaxy-ca.pem
+privaxy filters refresh --timeout 120
+privaxy stats --watch --json
+privaxy logs --follow
+```
+
+Use `privaxy --help` to list commands and `privaxy COMMAND --help` for options.
+In Docker, run `docker exec privaxy /app/privaxy status --json` inside the
+running container. For direct integrations the [local protocol](privaxy-types/src/control.rs)
+accepts one newline-terminated JSON request per connection.
+
+### PAC and WPAD on the proxy port
+
+Use `privaxy pac status` to inspect hosting or `privaxy pac export` to
+[publish the script externally](docs/cli.md#publishing-a-pac-file).
+Hosting is off by default. Existing PAC configurations use the web listener
+and stay inactive in headless mode. To serve both files over plain HTTP on
+the proxy port, edit the existing `[network]` section and send SIGHUP.
+Adapt the example to the trusted LAN and the proxy address clients can reach.
+
+```toml
+pac_enabled = true
+pac_serve_mode = "proxy"
+pac_proxy_host = "192.168.1.1:8100"
+pac_allowed_clients = ["192.168.1.0/24"]
+pac_host_aliases = ["router.example.lan"]
+```
+
+Use a direct URL such as `http://192.168.1.1:8100/proxy.pac` or
+`http://router.example.lan:8100/wpad.dat`. These unauthenticated files may
+reveal internal names and bypass rules. The proxy accepts only its local
+address or a configured DNS alias and the matching port. Non-loopback binds
+require explicit client IPs or CIDRs. With a loopback bind, an empty list
+allows loopback clients only. This list controls PAC downloads only.
+
+`pac_proxy_host` is the proxy advertised inside the script. Set it explicitly
+for wildcard binds such as `0.0.0.0` or `::`, including for export. Setting
+`pac_serve_mode = "web"` restores web-only hosting. Privaxy leaves DHCP
+and DNS discovery to the network administrator.
+
+In `pac_direct_fqdns`, a plain name such as `example.com` bypasses the proxy
+for that domain and its subdomains. Use `*.example.com` or `.example.com`
+for subdomains only. A single trailing dot on a rule or hostname has no
+effect on bypass matching. These forms work on both PAC listeners.
+
+If a reload rejects a PAC rule, you can still turn hosting off without editing
+the rules. This withdraws both URLs immediately. If you submit a new invalid
+rule at the same time, Privaxy rejects the whole save and hosting stays on.
+While hosting is off, saved invalid rules stay available for correction and
+do not block other network settings. Check `pac_status` for the error and
+correct it before exporting the script or enabling hosting again.
+
+If a reload changes the proxy address or port and a PAC rule fails validation,
+Privaxy withdraws the old script from both URLs and export. Fix the rule and
+reload to publish the new destination.
+
+The web UI checks for concurrent PAC edits before saving. If another client
+changed the settings, your draft stays visible. Copy any edits you want to keep,
+then choose **Discard draft and reload PAC settings** to see the current policy.
+An empty saved host, IP or domain entry has a removal button beside its field.
+
+HTTP and local control clients can request the same check. Include the complete
+result of `GET /api/settings/pac` or `pac_settings` as an `expected` object
+alongside the proposed fields in `PUT /api/settings/pac` or `set_pac_settings`.
+A mismatch returns HTTP 409 or the control error `conflict` without applying
+the edit. Requests that omit `expected` keep their previous behavior.
 
 ## Setup
 
@@ -422,10 +555,10 @@ Two options:
 
 - **Manual**: configure your browser/OS to use HTTP proxy `<host>:8100`
   for both HTTP and HTTPS.
-- **PAC** (recommended): point the client at
-  `http://<host>:8200/proxy.pac`. PAC is served unauthenticated so any
-  client on the network can fetch it. Configure direct-bypass rules
-  (internal CIDRs, FQDNs) under Settings → PAC.
+- **PAC** — Enable hosting and configure direct bypasses under Settings → PAC.
+  For web hosting, use `http://<host>:8200/proxy.pac` or the corresponding
+  HTTPS URL. Anyone who can reach the web listener can download the file.
+  For headless deployments, see [PAC and WPAD on the proxy port](#pac-and-wpad-on-the-proxy-port).
 
 ### 4. Cert-pinned hosts (exclusions)
 

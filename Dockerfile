@@ -58,7 +58,7 @@ FROM ${BUILD_MODE} AS source
 
 FROM debian:trixie-slim AS confdir
 ARG PRIVAXY_BASE_PATH="/conf"
-RUN mkdir -p "${PRIVAXY_BASE_PATH}"
+RUN mkdir -p "${PRIVAXY_BASE_PATH}" /runtime/privaxy && chmod 0700 /runtime/privaxy
 
 # --- Final image ---
 FROM gcr.io/distroless/cc-debian13:nonroot
@@ -66,7 +66,9 @@ ARG PRIVAXY_BASE_PATH="/conf"
 ARG PRIVAXY_PROXY_PORT=8100
 ARG PRIVAXY_WEB_PORT=8200
 ENV PRIVAXY_BASE_PATH="${PRIVAXY_BASE_PATH}"
+ENV PRIVAXY_CONTROL_SOCKET="/run/privaxy/control.sock"
 COPY --from=source /privaxy-out /app/privaxy
+COPY --from=confdir --chown=nonroot:nonroot /runtime/ /run/
 COPY --from=confdir --chown=nonroot:nonroot ${PRIVAXY_BASE_PATH} ${PRIVAXY_BASE_PATH}
 VOLUME ["${PRIVAXY_BASE_PATH}"]
 EXPOSE ${PRIVAXY_PROXY_PORT} ${PRIVAXY_WEB_PORT}
