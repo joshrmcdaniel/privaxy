@@ -102,6 +102,37 @@ mod match_tests {
     }
 
     #[test]
+    fn hostname_paths_start_after_the_authority_host() {
+        for url in [
+            "https://https/callback",
+            "https://https:pass@HTtPS./callback",
+        ] {
+            filter_match_url("||https/callback", url, true);
+            filter_match_url("||https/call*ack|", url, true);
+            filter_match_url("||https/callback|", url, true);
+            filter_match_url("||https/other", url, false);
+        }
+    }
+
+    #[test]
+    fn terminal_hostname_matches_only_a_complete_label_suffix() {
+        for (host, expected) in [
+            ("target.test", true),
+            ("nottarget.test.target.test.", true),
+            ("target.test.nottarget.test", false),
+            ("target.test.nottarget.test.", false),
+            ("target.test.target.test.example", false),
+        ] {
+            let url = format!("https://{host}/file.js");
+            filter_match_url("||target.test^", &url, expected);
+            filter_match_url("||target.test|", &url, expected);
+            hosts_filter_match_url("target.test", &url, expected);
+        }
+        // Without a terminal anchor, a whole label earlier in the host is valid.
+        filter_match_url("||target.test", "https://target.test.nottarget.test/", true);
+    }
+
+    #[test]
     fn hostname_anchor_matches_later_label_boundary() {
         // The first memmem hit can sit inside an earlier label (`xtracker`).
         // A later occurrence on a label boundary still anchors (#776).
@@ -1377,14 +1408,15 @@ mod match_tests {
 
     #[test]
     fn check_get_url_after_hostname_handles_bad_input() {
-        // The function requires an anchored occurrence of the filter hostname
-        // within the request hostname (`rel`), and the request hostname to
-        // necessarily be there in the URL, but should fail gracefully if that
-        // is not the case. Graceful failure here is returning an empty string
-        // for the rest of the URL.
+        let tail = |url: &str, host: &str, rel: usize, filter: &str| {
+            let request = request::Request::new_preparsed(url, host, "", "other", true, "GET");
+            get_url_after_hostname(&request, true, rel, filter)
+                .unwrap_or_default()
+                .to_owned()
+        };
         let rel = anchored_hostname_index("google.com", "www.google.com", false).unwrap();
         assert_eq!(
-            get_url_after_hostname(
+            tail(
                 "https://www.google.com/ad",
                 "www.google.com",
                 rel,
@@ -1393,7 +1425,7 @@ mod match_tests {
             "/ad"
         );
         assert_eq!(
-            get_url_after_hostname(
+            tail(
                 "https://www.google.com/?aclksa=l&ai=DChcSEwioqMfq5",
                 "www.google.com",
                 rel,
@@ -1403,7 +1435,7 @@ mod match_tests {
         );
         let rel = anchored_hostname_index("www.google.com", "www.google.com", false).unwrap();
         assert_eq!(
-            get_url_after_hostname(
+            tail(
                 "https://www.google.com/?aclksa=l&ai=DChcSEwioqMfq5",
                 "www.google.com",
                 rel,
@@ -1415,13 +1447,13 @@ mod match_tests {
         assert!(anchored_hostname_index("google.com", "www.youtube.com", false).is_none());
         // The request hostname not being found in the URL also yields an empty tail.
         assert_eq!(
-            get_url_after_hostname("https://www.youtube.com/ad", "youtube.org", 0, "google.com"),
+            tail("https://www.youtube.com/ad", "youtube.org", 0, "google.com"),
             ""
         );
         let rel =
             anchored_hostname_index("tracker.com", "xtracker.com.tracker.com", false).unwrap();
         assert_eq!(
-            get_url_after_hostname(
+            tail(
                 "https://xtracker.com.tracker.com/ad",
                 "xtracker.com.tracker.com",
                 rel,

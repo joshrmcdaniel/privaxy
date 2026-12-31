@@ -16,6 +16,8 @@ dependencies = [
  "memchr",
  "percent-encoding",
  "regex",
+ "regex-automata",
+ "regex-syntax",
  "rustc-hash",
  "seahash",
  "serde",

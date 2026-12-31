@@ -222,6 +222,7 @@ impl Proxy {
     async fn rules(&self, lines: &str) {
         self.blocker
             .replace_engine(vec![FilterList {
+                custom: false,
                 name: "fixture".into(),
                 contents: lines.into(),
                 trusted: true,
@@ -1192,21 +1193,24 @@ async fn connect_ip_pin_does_not_override_configured_doh_redirect_routing() {
     };
     let proxy = Proxy::with_doh(LocalExclusionStore::new(vec![]), doh).await;
     // A redirect uses the original DNS query even if the engine would remove it.
-    proxy.rules("*$removeparam=dns,other").await;
-    let tls = proxy
-        .connect(
-            &destination.addr.to_string(),
-            client_config(true, true),
-            "localhost",
-        )
-        .await;
-    let (status, body) = http_request(tls, "/dns-query?dns=AA", "application/dns-message").await;
-    assert_eq!(status, http::StatusCode::OK, "{body}");
-    let (sni, request) = resolver.request().await;
-    assert_eq!(sni.as_deref(), Some("localhost"));
-    assert!(request.starts_with(b"GET /dns-query?dns=AA HTTP/1.1"));
-    assert!(
-        destination.requests.try_recv().is_err(),
-        "redirect must resolve its own destination"
-    );
+    for rule in ["*$removeparam=dns,other", "*$removeparam,other"] {
+        proxy.rules(rule).await;
+        let tls = proxy
+            .connect(
+                &destination.addr.to_string(),
+                client_config(true, true),
+                "localhost",
+            )
+            .await;
+        let (status, body) =
+            http_request(tls, "/dns-query?dns=AA", "application/dns-message").await;
+        assert_eq!(status, http::StatusCode::OK, "{body}");
+        let (sni, request) = resolver.request().await;
+        assert_eq!(sni.as_deref(), Some("localhost"));
+        assert!(request.starts_with(b"GET /dns-query?dns=AA HTTP/1.1"));
+        assert!(
+            destination.requests.try_recv().is_err(),
+            "redirect must resolve its own destination"
+        );
+    }
 }

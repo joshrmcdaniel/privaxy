@@ -15,6 +15,7 @@ pub(crate) type FilterDataContextRef = std::sync::Arc<FilterDataContext>;
 pub(crate) struct FilterDataContext {
     pub(crate) memory: VerifiedFlatbufferMemory,
     pub(crate) debug: bool,
+    pub(crate) query_patterns: super::removeparam::Patterns,
     pub(crate) responses: [super::response::ResponseIndex; 2],
 }
 
@@ -22,11 +23,13 @@ impl FilterDataContext {
     pub(crate) fn new(
         memory: VerifiedFlatbufferMemory,
         responses: [super::response::ResponseIndex; 2],
+        query_patterns: super::removeparam::Patterns,
     ) -> FilterDataContextRef {
         let debug = memory.root().debug();
         FilterDataContextRef::new(Self {
             memory,
             debug,
+            query_patterns,
             responses,
         })
     }
@@ -43,7 +46,11 @@ impl FilterDataContext {
             root.unique_domains_values(),
         );
         let suffixes = request::hostname_suffixes(hostname);
-        Some(suffixes.filter_map(|suffix| domains.get(suffix)).collect())
+        Some(
+            suffixes
+                .filter_map(|suffix| domains.get(suffix.as_ref()))
+                .collect(),
+        )
     }
 }
 

@@ -18,6 +18,7 @@ mod tests {
             url,
             schema,
             hostname,
+            preparsed_hostname_start(url, hostname),
             source_hostname,
             third_party,
             url.to_string(),

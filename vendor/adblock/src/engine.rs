@@ -10,11 +10,12 @@ use crate::filters::fb_builder::EngineFlatBuilder;
 use crate::filters::fb_network_builder::{NetworkFilterDebugData, NetworkRulesBuilder};
 use crate::filters::filter_data_context::{FilterDataContext, FilterDataContextRef};
 use crate::filters::flatbuffer_generated::fb;
+use crate::filters::removeparam::Patterns;
 use crate::filters::response::{ResponseIndex, ResponseKind};
 use crate::flatbuffers::containers::flat_serialize::{FlatBuilder, FlatSerialize};
 use crate::flatbuffers::unsafe_tools::{BytesOwner, VerifiedFlatbufferMemory};
 use crate::lists::{
-    FilterParseError, FilterRejection, FilterSet, ParseOptions, ParsedLine, parse_filter_detailed,
+    FilterParseError, FilterParser, FilterRejection, FilterSet, ParseOptions, ParsedLine,
 };
 use crate::request::Request;
 use crate::resources::{Resource, ResourceStorage, ResourceStorageBackend};
@@ -124,7 +125,14 @@ impl Engine {
         let mut network_rules_builder = NetworkRulesBuilder::new(true);
         let mut cosmetic_filter_cache_builder = CosmeticFilterCacheBuilder::default();
 
+        let mut parser = FilterParser::default();
+        for filter in &network_filters {
+            parser.record_badfilter(filter);
+        }
         for filter in network_filters {
+            if parser.register(&filter).is_err() {
+                continue;
+            }
             network_rules_builder.add_filter(filter, Default::default(), &mut builder);
         }
         for filter in cosmetic_filters {
@@ -136,6 +144,7 @@ impl Engine {
             FlatSerialize::serialize(cosmetic_filter_cache_builder, &mut builder),
             Vec::new(),
             false,
+            parser.patterns.active,
             builder,
         )
     }
@@ -172,6 +181,7 @@ impl Engine {
         let mut network_rules_builder = NetworkRulesBuilder::new(optimize);
         let mut cosmetic_filter_cache_builder = CosmeticFilterCacheBuilder::default();
         let mut source_info_vec = Vec::new();
+        let mut parser = FilterParser::for_sources(list_sources);
 
         for (source_index, list_source) in set.list_sources.iter().enumerate() {
             let mut network_filter_count = 0;
@@ -179,7 +189,7 @@ impl Engine {
             let mut parse_error = 0;
             let mut invalid_lines = Vec::new();
             for (line_number, line) in list_source.list_text.lines().enumerate() {
-                let parsed_line = parse_filter_detailed(line, debug, list_source.parse_options);
+                let parsed_line = parser.parse(line, debug, list_source.parse_options);
                 match parsed_line {
                     Ok(ParsedLine::Network(filter)) => {
                         let debug_data = if debug {
@@ -257,6 +267,7 @@ impl Engine {
             cosmetic_rules_offset,
             source_info_vec,
             debug,
+            parser.patterns.active,
             builder,
         )
     }
@@ -268,12 +279,13 @@ impl Engine {
         cosmetic_rules: flatbuffers::WIPOffset<fb::CosmeticFilters<'a>>,
         source_info_vec: Vec<flatbuffers::WIPOffset<fb::SourceInfo<'a>>>,
         debug: bool,
+        patterns: Patterns,
         mut builder: EngineFlatBuilder<'a>,
     ) -> Self {
         let source_info_vec = FlatSerialize::serialize(source_info_vec, &mut builder);
         let responses = std::mem::take(&mut builder.responses);
         let memory = builder.finish(network_rules, cosmetic_rules, source_info_vec, debug);
-        let filter_data_context = FilterDataContext::new(memory, responses);
+        let filter_data_context = FilterDataContext::new(memory, responses, patterns);
         Self {
             blocker: Blocker::from_context(FilterDataContextRef::clone(&filter_data_context)),
             cosmetic_cache: CosmeticFilterCache::from_context(FilterDataContextRef::clone(
@@ -473,8 +485,7 @@ impl Engine {
     pub fn deserialize(&mut self, serialized: &[u8]) -> Result<(), DeserializationError> {
         let payload = deserialize_dat_file(serialized)?;
         let memory = load_flatbuffer_memory(payload)?;
-        self.use_flatbuffer_memory(memory);
-        Ok(())
+        self.use_flatbuffer_memory(memory)
     }
 
     /// Like [`Engine::deserialize`], but takes ownership of `serialized` and uses the rule data in
@@ -501,21 +512,29 @@ impl Engine {
             VerifiedFlatbufferMemory::from_owned_bytes(serialized, HEADER_PREFIX_LENGTH)
                 .map_err(DeserializationError::FlatBufferParsingError)?
         };
-        self.use_flatbuffer_memory(memory);
-        Ok(())
+        self.use_flatbuffer_memory(memory)
     }
 
-    fn use_flatbuffer_memory(&mut self, memory: VerifiedFlatbufferMemory) {
+    fn use_flatbuffer_memory(
+        &mut self,
+        memory: VerifiedFlatbufferMemory,
+    ) -> Result<(), DeserializationError> {
         let lists = memory.root().network_rules();
+        let patterns = Patterns::restore(
+            lists
+                .get(crate::filters::fb_network_builder::NetworkFilterListId::RemoveParam as usize),
+        )
+        .map_err(|_| DeserializationError::InvalidQuerySelector)?;
         let responses = ResponseKind::ALL
             .map(|kind| ResponseIndex::restore(kind, lists.get(kind.list() as usize)));
-        let context = FilterDataContext::new(memory, responses);
+        let context = FilterDataContext::new(memory, responses, patterns);
         self.filter_data_context = context;
         self.blocker =
             Blocker::from_context(FilterDataContextRef::clone(&self.filter_data_context));
         self.cosmetic_cache = CosmeticFilterCache::from_context(FilterDataContextRef::clone(
             &self.filter_data_context,
         ));
+        Ok(())
     }
 }
 

@@ -2,7 +2,7 @@
 
 use crate::filters::response::ResponseKind;
 use crate::{ResponseAction, ResponsePermissions};
-use memchr::{memchr as find_char, memrchr as find_char_reverse};
+use memchr::memrchr as find_char_reverse;
 use serde::Serialize;
 use std::collections::{BTreeSet, HashSet};
 use std::ops::DerefMut;
@@ -261,10 +261,12 @@ impl Blocker {
                 .map(|f| f.filter_mask.is_important())
                 .unwrap_or_else(|| false);
 
+        // No query modifier needs the shared URL regex cache.
+        drop(regex_manager);
         let rewritten_url = if important {
             None
         } else {
-            Self::apply_removeparam(&self.removeparam(), &ctx, regex_manager.deref_mut())
+            crate::filters::removeparam::rewrite(&self.removeparam(), &ctx)
         };
 
         // If something has already matched before but we don't know what, still return a match
@@ -282,94 +284,6 @@ impl Blocker {
             important,
             redirect,
             rewritten_url,
-        }
-    }
-
-    fn apply_removeparam(
-        removeparam_filters: &NetworkFilterList,
-        ctx: &RequestContext,
-        regex_manager: &mut RegexManager,
-    ) -> Option<String> {
-        /// Represents an `&`-separated argument from a URL query parameter string
-        enum QParam<'a> {
-            /// Just a key, e.g. `...&key&...`
-            KeyOnly(&'a str),
-            /// Key-value pair separated by an equal sign, e.g. `...&key=value&...`
-            KeyValue(&'a str, &'a str),
-        }
-
-        impl std::fmt::Display for QParam<'_> {
-            fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-                match self {
-                    Self::KeyOnly(k) => write!(f, "{k}"),
-                    Self::KeyValue(k, v) => write!(f, "{k}={v}"),
-                }
-            }
-        }
-
-        let url = &ctx.request.original_url;
-        // Only check for removeparam if there's a query string in the request URL
-        if let Some(i) = find_char(b'?', url.as_bytes()) {
-            // String indexing safety: indices come from `.len()` or `find_char` on individual ASCII
-            // characters (1 byte each), some plus 1.
-            let params_start = i + 1;
-            let hash_index = if let Some(j) = find_char(b'#', &url.as_bytes()[params_start..]) {
-                params_start + j
-            } else {
-                url.len()
-            };
-            let qparams = &url[params_start..hash_index];
-            let mut params: Vec<(QParam, bool)> = qparams
-                .split('&')
-                .map(|pair| {
-                    if let Some((k, v)) = pair.split_once('=') {
-                        QParam::KeyValue(k, v)
-                    } else {
-                        QParam::KeyOnly(pair)
-                    }
-                })
-                .map(|param| (param, true))
-                .collect();
-
-            let filters = removeparam_filters.check_all(ctx, regex_manager);
-            let mut rewrite = false;
-            for removeparam_filter in filters {
-                if let Some(removeparam) = &removeparam_filter.modifier_option {
-                    params.iter_mut().for_each(|(param, include)| {
-                        if let QParam::KeyValue(k, v) = param
-                            && !v.is_empty()
-                            && k == removeparam
-                        {
-                            *include = false;
-                            rewrite = true;
-                        }
-                    });
-                }
-            }
-            if rewrite {
-                let p = itertools::join(
-                    params
-                        .into_iter()
-                        .filter(|(_, include)| *include)
-                        .map(|(param, _)| param),
-                    "&",
-                );
-                let new_param_str = if p.is_empty() {
-                    String::from("")
-                } else {
-                    format!("?{p}")
-                };
-                Some(format!(
-                    "{}{}{}",
-                    &url[0..i],
-                    new_param_str,
-                    &url[hash_index..]
-                ))
-            } else {
-                None
-            }
-        } else {
-            None
         }
     }
 

@@ -7,9 +7,6 @@ use std::sync::Arc;
 use regex::Regex;
 use std::sync::LazyLock;
 
-/// For now, only support `$removeparam` with simple alphanumeric/dash/underscore patterns.
-static VALID_PARAM: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"^[a-zA-Z0-9_\-]+$").unwrap());
-
 #[derive(Clone, Copy)]
 pub(crate) enum NetworkFilterLeftAnchor {
     /// A `||` token, which represents a match to the start of a domain or subdomain segment.
@@ -49,6 +46,8 @@ fn parse_pipe_delimited_domains<'a>(
     let domains: Vec<(bool, &'a str)> = value
         .split('|')
         .map(|domain| {
+            // Request suffixes omit the DNS root label for every filter type.
+            let domain = domain.strip_suffix('.').unwrap_or(domain);
             if let Some(negated_domain) = domain.strip_prefix('~') {
                 (false, negated_domain)
             } else {
@@ -183,13 +182,15 @@ impl AbstractNetworkFilter<'_> {
             exception = true;
         }
 
-        let response_index = response_options_index(line);
-        if response_index.is_some() && line.len() > 4096 {
+        let modifier = modifier_options_index(line);
+        if matches!(modifier, Some((_, Modifier::Response))) && line.len() > 4096 {
             return Err(NetworkFilterError::Response(
                 "response rule exceeds 4096 bytes",
             ));
         }
-        let maybe_options_index = response_index.or_else(|| line.rfind('$'));
+        let maybe_options_index = modifier
+            .map(|(index, _)| index)
+            .or_else(|| ordinary_options_index(line));
 
         let mut options = None;
         if let Some(options_index) = maybe_options_index {
@@ -201,7 +202,7 @@ impl AbstractNetworkFilter<'_> {
             options = Some(parse_filter_options(
                 raw_options,
                 exception,
-                response_index.is_some(),
+                modifier.map(|(_, kind)| kind),
                 opts,
                 failing_option,
             )?);
@@ -240,15 +241,74 @@ impl AbstractNetworkFilter<'_> {
     }
 }
 
+// Ordinary filters tolerate partially supported scope lists. Silently
+// dropping a restriction could strip parameters from unrelated requests.
+#[derive(Default)]
+struct RemoveparamScopes {
+    from: bool,
+    to: bool,
+    method: bool,
+    party: bool,
+}
+
+impl RemoveparamScopes {
+    fn check(&mut self, option: &str, value: &str, raw: &str) -> Result<(), NetworkFilterError> {
+        let invalid = NetworkFilterError::UnsupportedRemoveparamScope;
+        let seen = match option {
+            "domain" | "from" | "to" => {
+                if raw.starts_with('~')
+                    || value.split('|').any(|domain| {
+                        let domain = domain.strip_prefix('~').unwrap_or(domain);
+                        crate::utils::bracketed_ipv6(domain).is_none()
+                            && !super::removeparam::authority::valid_dns_labels(
+                                domain.strip_suffix('.').unwrap_or(domain),
+                            )
+                    })
+                {
+                    return Err(invalid);
+                }
+                if option == "to" {
+                    &mut self.to
+                } else {
+                    &mut self.from
+                }
+            }
+            "method" => {
+                if raw.starts_with('~')
+                    || value.split('|').any(|method| {
+                        let method = method.strip_prefix('~').unwrap_or(method);
+                        !["get", "head", "post"]
+                            .iter()
+                            .any(|m| method.eq_ignore_ascii_case(m))
+                    })
+                {
+                    return Err(invalid);
+                }
+                &mut self.method
+            }
+            "generichide" | "ghide" => return Err(invalid),
+            "removeparam" | "redirect" | "redirect-rule" | "rewrite" | "csp" => return Ok(()),
+            _ if raw.contains('=') || raw.starts_with("~~") => return Err(invalid),
+            "3p" | "third-party" | "1p" | "first-party" => &mut self.party,
+            _ => return Ok(()),
+        };
+        if std::mem::replace(seen, true) {
+            return Err(invalid);
+        }
+        Ok(())
+    }
+}
+
 fn parse_filter_options<'a>(
     raw_options: &'a str,
     exception: bool,
-    response: bool,
+    modifier: Option<Modifier>,
     opts: ParseOptions,
     failing_option: &mut Option<&'a str>,
 ) -> Result<Vec<NetworkFilterOption<'a>>, NetworkFilterError> {
     let mut result = vec![];
     let mut remaining = Some(raw_options);
+    let mut scopes = RemoveparamScopes::default();
 
     while let Some(options) = remaining.take() {
         // A modifier consumes exactly its own expression. Only then can a
@@ -299,6 +359,12 @@ fn parse_filter_options<'a>(
             }
             continue;
         }
+        if let Some(value) = options.strip_prefix("removeparam=") {
+            let (selector, tail) = super::removeparam::split_selector(value)?;
+            result.push(NetworkFilterOption::Removeparam(selector));
+            remaining = tail;
+            continue;
+        }
         let raw_option = match options.split_once(',') {
             Some((first, tail)) => {
                 remaining = Some(tail);
@@ -319,7 +385,7 @@ fn parse_filter_options<'a>(
 
         // Standard network filters can ignore unsupported members of a
         // domain or method list. Response actions must never widen the scope.
-        if response {
+        if matches!(modifier, Some(Modifier::Response)) {
             match option {
                 "domain" | "from"
                     if negation
@@ -392,15 +458,7 @@ fn parse_filter_options<'a>(
                 NetworkFilterOption::Csp(if !value.is_empty() { Some(value) } else { None })
             }
             ("removeparam", true) => return Err(NetworkFilterError::NegatedRemoveparam),
-            ("removeparam", false) => {
-                if value.is_empty() {
-                    return Err(NetworkFilterError::EmptyRemoveparam);
-                }
-                if !VALID_PARAM.is_match(value) {
-                    return Err(NetworkFilterError::RemoveparamRegexUnsupported);
-                }
-                NetworkFilterOption::Removeparam(value)
-            }
+            ("removeparam", false) => NetworkFilterOption::Removeparam(""),
             ("generichide", true) | ("ghide", true) => {
                 return Err(NetworkFilterError::NegatedGenericHide);
             }
@@ -458,22 +516,169 @@ fn parse_filter_options<'a>(
             }
             (_, _) => return Err(NetworkFilterError::UnrecognisedOption),
         });
+        if matches!(modifier, Some(Modifier::Removeparam)) {
+            scopes.check(option, value, raw_option)?;
+        }
     }
     *failing_option = None;
     Ok(result)
 }
 
-/// Find the separator before any response expression. The ordinary last-`$`
-/// rule fails for anchors, captures, and JSONPath roots. Also recognize
-/// malformed option spellings so a later `$script` can't turn one into a block.
-pub(crate) fn response_options_index(line: &str) -> Option<usize> {
-    static MODIFIER: LazyLock<Regex> = LazyLock::new(|| {
-        Regex::new(r"(?i)[$,]\s*~*(?:replace|jsonprune)(?:[^a-z0-9_-]|$)").unwrap()
+#[derive(Clone, Copy)]
+pub(crate) enum Modifier {
+    Response,
+    Removeparam,
+}
+
+#[derive(Default, PartialEq)]
+enum RegexPrefix {
+    #[default]
+    Ordinary,
+    Escape,
+    ClassOpen,
+    ClassNegation,
+}
+
+// Scan left to right, including when a regex contains many dollar signs.
+#[derive(Default)]
+struct RegexCursor {
+    offset: usize,
+    class_depth: usize,
+    prefix: RegexPrefix,
+}
+
+impl RegexCursor {
+    fn advance(&mut self, byte: u8) {
+        use RegexPrefix::*;
+
+        self.offset += 1;
+        match (std::mem::take(&mut self.prefix), byte) {
+            (Escape, _) => {}
+            (_, b'\\') => self.prefix = Escape,
+            (_, b'[') => {
+                self.class_depth += 1;
+                self.prefix = ClassOpen;
+            }
+            (ClassOpen, b'^') => self.prefix = ClassNegation,
+            // Rust regex treats ']' as a literal immediately after '[' or '[^'.
+            (Ordinary, b']') => self.class_depth = self.class_depth.saturating_sub(1),
+            _ => {}
+        }
+    }
+
+    fn literal_dollar(&mut self, line: &str, dollar: usize, marker: usize) -> bool {
+        for &byte in &line.as_bytes()[self.offset..dollar] {
+            self.advance(byte);
+        }
+        if self.prefix == RegexPrefix::Escape {
+            return true;
+        }
+        if self.class_depth == 0 {
+            return false;
+        }
+        // Only count a class that closes before the candidate modifier.
+        // In /ads[$xhr,replace=/old/]/ the ']' belongs to the replacement.
+        for &byte in &line.as_bytes()[dollar..marker] {
+            self.advance(byte);
+            if self.class_depth == 0 {
+                return true;
+            }
+        }
+        false
+    }
+}
+
+fn ordinary_options_index(line: &str) -> Option<usize> {
+    let last = line.rfind('$')?;
+    let pattern = line.strip_prefix("@@").unwrap_or(line);
+    let Some(body) = pattern.strip_prefix('/').and_then(|s| s.strip_suffix('/')) else {
+        return Some(last);
+    };
+    let mut regex = RegexCursor::default();
+    for byte in body.bytes() {
+        if byte == b'$'
+            && regex.prefix != RegexPrefix::Escape
+            && regex.class_depth == 0
+            && !matches!(
+                body.as_bytes().get(regex.offset + 1),
+                None | Some(b'|' | b')')
+            )
+        {
+            return Some(last);
+        }
+        regex.advance(byte);
+    }
+    (regex.class_depth != 0).then_some(last)
+}
+
+fn first_query_delimiter(text: &str) -> Option<usize> {
+    let delimiter = text.find('?');
+    #[cfg(test)]
+    unit_tests::QUERY_SCAN_BYTES.with(|bytes| {
+        bytes.set(bytes.get() + delimiter.map_or(text.len(), |index| index + 1));
     });
-    let start = line.find('$')?;
-    let suffix = &line[start..];
-    let marker = MODIFIER.find(suffix)?;
-    line[..=start + marker.start()].rfind('$')
+    delimiter
+}
+
+/// Resolve modifiers before interpreting the URL as a regex. An expression
+/// may itself contain dollars, brackets, commas and slashes. Once a modifier
+/// starts, only its own parser can consume it, even when it is malformed.
+pub(crate) fn modifier_options_index(line: &str) -> Option<(usize, Modifier)> {
+    static MODIFIER: LazyLock<Regex> = LazyLock::new(|| {
+        // A query option ends at an assignment, delimiter or end of line.
+        // A filename such as '$removeparam.js' can precede the real options.
+        Regex::new(
+            r"(?i)[$,]\s*~*(?:(removeparam)(?:\s|[,=]|$)|(?:replace|jsonprune)(?:[^a-z0-9_-]|$))",
+        )
+        .unwrap()
+    });
+    let mut dollars = line.match_indices('$').map(|(i, _)| i).peekable();
+    dollars.peek()?;
+    // A rule can contain many literal $removeparam assignments. Locate the
+    // query once so each candidate only inspects its own part of the line.
+    let query_start = first_query_delimiter(line).unwrap_or(line.len());
+    // A slash inside a URL regex need not be escaped. Use its possible end
+    // only to recognize literal dollars and unambiguous end anchors.
+    let mut regex = RegexCursor::default();
+    let regex_end = if !line.strip_prefix("@@").unwrap_or(line).starts_with('/') {
+        0
+    } else if line.ends_with('/') {
+        line.len()
+    } else {
+        line.rfind("/$").unwrap_or(0)
+    };
+    while let Some(index) = dollars.next() {
+        let end = dollars.peek().copied().unwrap_or(line.len());
+        let options = &line[index..end];
+        // In /(track$|foo,removeparam=bar)/ the comma belongs to the next
+        // alternative. Neither '|' nor ')' can start an option list.
+        if index < regex_end && options[1..].starts_with(['|', ')']) {
+            continue;
+        }
+        let Some(marker) = MODIFIER.captures(options) else {
+            continue;
+        };
+        if index < regex_end && regex.literal_dollar(line, index, index + marker.get(0)?.start()) {
+            continue;
+        }
+        if marker.get(1).is_none() {
+            return Some((index, Modifier::Response));
+        }
+        // Preserve a literal query key only when a separate option list
+        // follows it. Never skip a regex, a scope list or an empty selector.
+        let prefix = &line[..index];
+        if end < line.len()
+            && query_start < index
+            && prefix.ends_with(['?', '&'])
+            && options
+                .strip_prefix("$removeparam=")
+                .is_some_and(super::removeparam::is_literal_key)
+        {
+            continue;
+        }
+        return Some((index, Modifier::Removeparam));
+    }
+    None
 }
 
 #[cfg(test)]

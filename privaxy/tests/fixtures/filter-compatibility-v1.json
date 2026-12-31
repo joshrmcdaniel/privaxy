@@ -33,7 +33,7 @@
   },
   {
     "dialect": "AdGuard",
-    "revision": "synthetic-v1",
+    "revision": "synthetic-v2",
     "trusted": false,
     "conditions": {"adguard": false},
     "rules": [
@@ -41,20 +41,113 @@
       "||inactive.test^",
       "!#endif",
       "||shop.test/api?$removeparam=track,xhr",
-      "@@||shop.test/api?$removeparam=track",
-      "||shop.test/api?$removeparam=/^utm_/",
-      "||shop.test/api?$removeparam",
-      "||data.test/api?$replace=/old/new/"
+      "@@||shop.test/api?key=$removeparam=track",
+      "||shop.test/api?$removeparam=/^utm_/i",
+      "||shop.test/all?$removeparam",
+      "@@||shop.test/all?keep=$removeparam",
+      "||data.test/api?$replace=/old/new/",
+      "||shop.test/api?$removeparam=",
+      "||shop.test/api?$removeparam=/key/g"
     ],
-    "network": 1,
+    "network": 5,
     "cosmetic": 0,
-    "rejected_lines": [5, 6, 7, 8],
+    "rejected_lines": [9, 10, 11],
     "requests": [
       {"url": "https://shop.test/api?track=a&keep=b&track=c", "type": "xmlhttprequest", "rewrite": "https://shop.test/api?keep=b"},
       {"url": "https://shop.test/api?track=a", "type": "xmlhttprequest", "rewrite": "https://shop.test/api"},
-      {"url": "https://shop.test/api?track&track=&Track=a&utm_source=b", "type": "xmlhttprequest"},
+      {"url": "https://shop.test/api?track&track=&Track=a&UTM_source=b", "type": "xmlhttprequest", "rewrite": "https://shop.test/api?track&track=&Track=a"},
+      {"url": "https://shop.test/api?key=x&track=y&utm_a=b", "type": "xmlhttprequest", "rewrite": "https://shop.test/api?key=x&track=y"},
+      {"url": "https://shop.test/all?key=x&track=y", "type": "document", "rewrite": "https://shop.test/all"},
+      {"url": "https://shop.test/all?keep=x&track=y", "type": "document"},
       {"url": "https://shop.test/api?track=a", "type": "image"},
       {"url": "https://data.test/api?q", "type": "xmlhttprequest"}
+    ]
+  },
+  {
+    "dialect": "uBlock Origin",
+    "revision": "synthetic-v3",
+    "trusted": false,
+    "rules": [
+      "/ads?ids[$xhr",
+      "@@/ads?ids[]=safe$xhr",
+      "/login?ids[$removeparam=track",
+      "/auth?$removeparam",
+      "@@/auth?ids[$removeparam",
+      "/dest?$removeparam=track,to=[::1]",
+      "/source?$removeparam=track,domain=[::1]",
+      "/app?$removeparam=track,from=store_app.test",
+      "/callback?$removeparam",
+      "@@||[::1]:8443/callback?$removeparam,1p",
+      "*$removeparam=track,to=shop.test|[::1]:80",
+      "*$removeparam=track,from=store_app.test|*.test",
+      "@@*$removeparam,domain=[::1]|[::xyz]"
+    ],
+    "network": 10,
+    "cosmetic": 0,
+    "rejected_lines": [11, 12, 13],
+    "requests": [
+      {"url": "https://shop.test/ads?ids[]=a", "type": "xhr", "block": true},
+      {"url": "https://shop.test/ads?ids[]=safe", "type": "xhr", "exception": true},
+      {"url": "https://shop.test/login?ids[]=a&track=x", "type": "xhr", "rewrite": "https://shop.test/login?ids[]=a"},
+      {"url": "https://shop.test/auth?ids[]=a&state=S", "type": "xhr"},
+      {"url": "https://shop.test/auth?ids=a&state=S", "type": "xhr", "rewrite": "https://shop.test/auth"},
+      {"url": "https://[0:0:0:0:0:0:0:1]/dest?track=x", "type": "xhr", "rewrite": "https://[0:0:0:0:0:0:0:1]/dest"},
+      {"url": "https://shop.test/source?track=x", "source": "https://[0:0:0:0:0:0:0:1]/", "type": "xhr", "rewrite": "https://shop.test/source"},
+      {"url": "https://shop.test/app?track=x", "source": "https://STORE_APP.test/", "type": "xhr", "rewrite": "https://shop.test/app"},
+      {"url": "https://[::1]:8443/callback?code=K&state=S", "source": "https://[0:0:0:0:0:0:0:1]/", "type": "xhr"},
+      {"url": "https://[::1]:8443/callback?code=K&state=S", "source": "https://[::2]/", "type": "xhr", "rewrite": "https://[::1]:8443/callback"}
+    ]
+  },
+  {
+    "dialect": "uBlock Origin",
+    "revision": "modifier-boundaries-trusted",
+    "trusted": true,
+    "rules": [
+      "/ads[$replace=/old/]/",
+      "/bad[$removeparam=/]/",
+      "/allow/app.js$script",
+      "@@/allow[$removeparam=/]/",
+      "/api?$removeparam=id$xhr",
+      "/other?$removeparam=id$removeparam=track",
+      "/data?$removeparam",
+      "@@/data?$removeparam=id$removeparam",
+      "/shop\\.test/regex\\?\\$removeparam=id/$xhr",
+      "/unsafe?$removeparam=/broken$script"
+    ],
+    "network": 7,
+    "cosmetic": 0,
+    "rejected_lines": [2, 4, 10],
+    "requests": [
+      {"url": "https://shop.test/ads[0]?track=1", "type": "xhr", "response_actions": 1},
+      {"url": "https://shop.test/ads/app.js", "type": "script"},
+      {"url": "https://shop.test/bad/app.js", "type": "script"},
+      {"url": "https://shop.test/allow/app.js", "type": "script", "block": true},
+      {"url": "https://shop.test/api?$removeparam=id&track=1", "type": "xhr", "block": true},
+      {"url": "https://shop.test/api?$removeparam=id&track=1", "type": "script"},
+      {"url": "https://shop.test/other?$removeparam=id&track=1&state=S", "type": "xhr", "rewrite": "https://shop.test/other?$removeparam=id&state=S"},
+      {"url": "https://shop.test/data?$removeparam=id&track=1&state=S", "type": "xhr"},
+      {"url": "https://shop.test/data?other=id&track=1&state=S", "type": "xhr", "rewrite": "https://shop.test/data"},
+      {"url": "https://shop.test/regex?$removeparam=id&track=1", "type": "xhr", "block": true}
+    ]
+  },
+  {
+    "dialect": "uBlock Origin",
+    "revision": "modifier-boundaries-untrusted",
+    "trusted": false,
+    "rules": [
+      "/ads[$replace=/old/]/",
+      "/ads[$xhr,replace=/old/]/",
+      "@@/ads[$replace=/old/]/",
+      "@@/bad[$removeparam=/]/",
+      "/bad/app.js$script"
+    ],
+    "network": 2,
+    "cosmetic": 0,
+    "rejected_lines": [1, 2, 4],
+    "requests": [
+      {"url": "https://shop.test/ads[0]?track=1", "type": "xhr"},
+      {"url": "https://shop.test/ads/app.js", "type": "script"},
+      {"url": "https://shop.test/bad/app.js", "type": "script", "block": true}
     ]
   }
 ]

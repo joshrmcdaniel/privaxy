@@ -3,28 +3,28 @@
     "file": "filters.txt",
     "sha256": "896c8e96ead5890d5b2d8d093357c2c671880928c5c7178bee7ea9f8858dbf9f",
     "trusted": true,
-    "loaded": 22821,
-    "rejected": 606
+    "loaded": 22828,
+    "rejected": 599
   },
   {
     "file": "privacy.txt",
     "sha256": "f28a55fcf6a744d5fdc2871f122f7cc984ba39247bc24babeca99dd5b2221368",
     "trusted": true,
-    "loaded": 1579,
-    "rejected": 266
+    "loaded": 1585,
+    "rejected": 260
   },
   {
     "file": "unbreak.txt",
     "sha256": "ab6ee7a0318b4b0fd87c81ff37f88bb125e2a95fe85b2fef0da9c94e76ea06bc",
     "trusted": true,
-    "loaded": 2462,
-    "rejected": 95
+    "loaded": 2467,
+    "rejected": 90
   },
   {
     "file": "17.txt",
     "sha256": "57fbd8609ba75272aba13be5ee1f1bb5e07cf034a03ac6e631828968c150ff3e",
     "trusted": false,
-    "loaded": 2566,
-    "rejected": 208
+    "loaded": 2733,
+    "rejected": 41
   }
 ]

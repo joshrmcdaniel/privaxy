@@ -9,6 +9,7 @@ pub(crate) mod fb_network;
 pub(crate) mod fb_network_builder;
 pub(crate) mod filter_data_context;
 pub mod network;
+pub(crate) mod removeparam;
 pub mod response;
 pub(crate) mod token_selector;
 
@@ -29,3 +30,6 @@ pub(crate) mod flatbuffer_generated {
 
 #[cfg(test)]
 mod response_tests;
+
+#[cfg(test)]
+mod removeparam_tests;

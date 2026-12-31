@@ -15,7 +15,7 @@ use crate::filters::network::NetworkFilterMaskHelper;
 use crate::flatbuffers::containers::flat_multimap::FlatMultiMapBuilder;
 use crate::flatbuffers::containers::flat_serialize::{FlatBuilder, FlatSerialize};
 use crate::optimizer;
-use crate::utils::{Hash, ShortHash, to_short_hash};
+use crate::utils::{Hash, ShortHash, domain_key, to_short_hash};
 
 use super::flat::fb;
 
@@ -57,6 +57,7 @@ struct NetworkFilterListBuilder<'a, 'f> {
     opt_domains_map_builder: FlatMultiMapBuilder<ShortHash, NetworkFilterFlatEntry<'a>>,
     opt_to_domains_map_builder: FlatMultiMapBuilder<ShortHash, NetworkFilterFlatEntry<'a>>,
     token_frequencies: TokenSelector,
+    query_entries: Vec<(NetworkFilterFlatEntry<'a>, Box<[Hash]>)>,
     filters_to_optimize: HashMap<ShortHash, Vec<NetworkFilter<'f>>>,
     tokens_buffer: TokensBuffer,
     optimize: bool,
@@ -77,45 +78,21 @@ impl<'a, 'f> FlatSerialize<'a, EngineFlatBuilder<'a>>
         (network_filter, debug_data): (NetworkFilter<'f>, NetworkFilterDebugData),
         builder: &mut EngineFlatBuilder<'a>,
     ) -> WIPOffset<fb::NetworkFilter<'a>> {
-        let opt_domains = network_filter.opt_domains.as_ref().map(|v| {
-            let mut o: Vec<DomainId> = v
-                .iter()
-                .map(|x| builder.get_or_insert_unique_domain(&network_filter.source_domain(x)))
-                .collect();
-            o.sort_unstable();
-            o.dedup();
-            FlatSerialize::serialize(o, builder)
-        });
-
-        let opt_not_domains = network_filter.opt_not_domains.as_ref().map(|v| {
-            let mut o: Vec<DomainId> = v
-                .iter()
-                .map(|x| builder.get_or_insert_unique_domain(&network_filter.source_domain(x)))
-                .collect();
-            o.sort_unstable();
-            o.dedup();
-            FlatSerialize::serialize(o, builder)
-        });
-
-        let opt_to_domains = network_filter.opt_to_domains.as_ref().map(|v| {
-            let mut o: Vec<DomainId> = v
-                .iter()
-                .map(|x| builder.get_or_insert_unique_domain(x))
-                .collect();
-            o.sort_unstable();
-            o.dedup();
-            FlatSerialize::serialize(o, builder)
-        });
-
-        let opt_not_to_domains = network_filter.opt_not_to_domains.as_ref().map(|v| {
-            let mut o: Vec<DomainId> = v
-                .iter()
-                .map(|x| builder.get_or_insert_unique_domain(x))
-                .collect();
-            o.sort_unstable();
-            o.dedup();
-            FlatSerialize::serialize(o, builder)
-        });
+        let mut serialize_domains = |domains: &Option<Vec<&str>>| {
+            domains.as_ref().map(|domains| {
+                let mut ids: Vec<DomainId> = domains
+                    .iter()
+                    .map(|domain| builder.get_or_insert_unique_domain(&domain_key(domain)))
+                    .collect();
+                ids.sort_unstable();
+                ids.dedup();
+                FlatSerialize::serialize(ids, builder)
+            })
+        };
+        let opt_domains = serialize_domains(&network_filter.opt_domains);
+        let opt_not_domains = serialize_domains(&network_filter.opt_not_domains);
+        let opt_to_domains = serialize_domains(&network_filter.opt_to_domains);
+        let opt_not_to_domains = serialize_domains(&network_filter.opt_not_to_domains);
 
         let modifier_option = network_filter
             .modifier_option
@@ -181,6 +158,7 @@ impl<'a, 'f> NetworkFilterListBuilder<'a, 'f> {
             opt_domains_map_builder: FlatMultiMapBuilder::with_capacity(256),
             opt_to_domains_map_builder: FlatMultiMapBuilder::with_capacity(256),
             token_frequencies: TokenSelector::new(1024),
+            query_entries: Vec::new(),
             filters_to_optimize: HashMap::new(),
             tokens_buffer: TokensBuffer::default(),
             optimize,
@@ -199,18 +177,13 @@ impl<'a, 'f> NetworkFilterListBuilder<'a, 'f> {
         //  1) All its positive `$to=` destinations are too common (e.g. `$to=com`) and there is no
         //     more selective key (pattern/hostname tokens or `$domain=`/`$from=`);
         //  2) it has only excluded `$to=~` destinations and would land in the catch-all bucket.
-        if network_filter.to_only_broad
-            && matches!(
-                multi_tokens,
-                FilterTokens::OptToDomains | FilterTokens::Empty
-            )
-        {
-            return;
-        }
-        if network_filter.opt_to_domains.is_none()
+        // Query rules have a dedicated index. Keep both sides of an
+        // exemption even for an exclusion-only destination list.
+        let broad = network_filter.unindexable_destination(&multi_tokens);
+        let exclude_only = network_filter.opt_to_domains.is_none()
             && network_filter.opt_not_to_domains.is_some()
-            && multi_tokens == FilterTokens::Empty
-        {
+            && multi_tokens == FilterTokens::Empty;
+        if broad || (exclude_only && !network_filter.is_removeparam()) {
             return;
         }
 
@@ -222,12 +195,19 @@ impl<'a, 'f> NetworkFilterListBuilder<'a, 'f> {
         {
             // Serialize now (even if it matches to a bad filter later);
             // Although store the id for later bad-filter pruning.
+            let query = network_filter.is_removeparam();
             let filter = FlatSerialize::serialize((network_filter, debug_data), builder);
             match multi_tokens {
                 FilterTokens::Empty => {
                     self.token_frequencies.record_usage(0);
                     self.filter_map_builder
                         .insert(0, NetworkFilterFlatEntry { filter, id });
+                }
+                FilterTokens::Other if query => {
+                    self.query_entries.push((
+                        NetworkFilterFlatEntry { filter, id },
+                        self.tokens_buffer.as_slice().into(),
+                    ));
                 }
                 FilterTokens::Other => {
                     let token = self
@@ -259,6 +239,23 @@ impl<'a, 'f> NetworkFilterListBuilder<'a, 'f> {
                 .entry(0)
                 .or_default()
                 .push(network_filter.clone());
+        }
+    }
+
+    // Query candidates share a request budget. Choosing a bucket from the
+    // running counts would let list order decide which wildcards spend it.
+    // Count the eligible keys of all surviving rules before choosing any.
+    fn index_query_entries(&mut self, disabled: &HashSet<Hash>) {
+        self.query_entries
+            .retain(|(entry, _)| !disabled.contains(&entry.id));
+        for (_, tokens) in &self.query_entries {
+            for &token in tokens {
+                self.token_frequencies.record_usage(token);
+            }
+        }
+        for (entry, tokens) in self.query_entries.drain(..) {
+            let token = self.token_frequencies.select_least_used_token(&tokens);
+            self.filter_map_builder.insert(to_short_hash(token), entry);
         }
     }
 }
@@ -407,6 +404,7 @@ impl<'a, 'f> FlatSerialize<'a, EngineFlatBuilder<'a>> for NetworkRulesBuilder<'a
                 .opt_to_domains_map_builder
                 .retain_by_value(|entry| !value.bad_filter_ids.contains(&entry.id));
 
+            rule_list.index_query_entries(&value.bad_filter_ids);
             let flat_filter_map =
                 FlatMultiMapBuilder::finish(rule_list.filter_map_builder, builder);
             let flat_opt_domains_map =

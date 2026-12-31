@@ -102,9 +102,10 @@ async fn offline_diagnostics(f: &Fixture) {
     let rules = concat!(
         "! https://user:secret@private.test/list\n",
         "||private.test/path?key=secret$privatetoken=secret\n",
-        "@@||private.test^$removeparam=secret\n",
+        "@@||private.test^$removeparam=/secret/g\n",
         "||private.test^$replace=/secret/new/\n",
         "||private.test^$denyallow=secret.test,urlskip=1\n",
+        "||private.test^$removeparam=/a**/\n",
     );
     let report = run(
         cli(f, &["filters", "diagnose", "-", "--json"]),
@@ -114,13 +115,16 @@ async fn offline_diagnostics(f: &Fixture) {
     .await;
     let data: Value = serde_json::from_slice(&report.stdout).unwrap();
     assert_eq!(data["trusted"], false);
-    assert_eq!(data["rejected"], 4);
+    assert_eq!(data["rejected"], 5);
     let groups = data["groups"].as_array().unwrap();
     assert!(groups.iter().any(|g| g["option"] == "redacted"));
     assert!(groups
         .iter()
         .any(|g| g["option"] == "denyallow" && g["lines"] == json!([5])));
     assert!(groups.iter().any(|g| g["category"] == "permission"));
+    assert!(groups.iter().any(|g| g["category"] == "invalid_value"
+        && g["option"] == "removeparam"
+        && g["lines"] == json!([6])));
     assert!(groups
         .iter()
         .any(|g| g["exception"] == true && g["option"] == "removeparam"));
@@ -132,7 +136,7 @@ async fn offline_diagnostics(f: &Fixture) {
         &["filters", "diagnose", file.to_str().unwrap(), "--trusted"],
     )
     .await;
-    assert!(String::from_utf8_lossy(&text).contains("network=1  cosmetic=0  rejected=3"));
+    assert!(String::from_utf8_lossy(&text).contains("network=1  cosmetic=0  rejected=4"));
     let error = run(
         cli(f, &["filters", "diagnose", "-"]),
         Some("!#include https://private.test/secret"),

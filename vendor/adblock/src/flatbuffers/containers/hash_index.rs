@@ -230,6 +230,10 @@ mod tests {
         // Verify get_hash is stable.
         // If the value changes, update ADBLOCK_RUST_DAT_VERSION.
         let message = "If the value changes, update ADBLOCK_RUST_DAT_VERSION.";
-        assert_eq!(get_hash(&"adblock-rust"), 5391703202028078439, "{message}");
+        #[cfg(target_pointer_width = "64")]
+        let expected = 5391703202028078439;
+        #[cfg(target_pointer_width = "32")]
+        let expected = 836552810;
+        assert_eq!(get_hash(&"adblock-rust"), expected, "{message}");
     }
 }

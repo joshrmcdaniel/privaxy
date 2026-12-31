@@ -7,6 +7,43 @@ use seahash::hash;
 use seahash::reference::hash;
 
 pub use arrayvec::ArrayVec;
+use std::borrow::Cow;
+use std::net::{IpAddr, Ipv6Addr};
+
+pub(crate) fn bracketed_ipv6(host: &str) -> Option<Ipv6Addr> {
+    host.strip_prefix('[')?.strip_suffix(']')?.parse().ok()
+}
+
+pub(crate) fn ip_literal(host: &str) -> Option<IpAddr> {
+    match host.as_bytes().first()? {
+        b'[' => bracketed_ipv6(host).map(IpAddr::V6),
+        b'0'..=b'9' => host
+            .strip_suffix('.')
+            .unwrap_or(host)
+            .parse()
+            .ok()
+            .map(IpAddr::V4),
+        _ => None,
+    }
+}
+
+/// Canonical key for domain options, including equivalent IPv6 spellings.
+/// The request's hostname retains its original length for URL offsets.
+pub(crate) fn domain_key(domain: &str) -> Cow<'_, str> {
+    if let Some(address) = bracketed_ipv6(domain) {
+        Cow::Owned(format!("[{address}]"))
+    } else {
+        cow_ascii_lowercase(domain)
+    }
+}
+
+pub(crate) fn cow_ascii_lowercase(s: &str) -> Cow<'_, str> {
+    if s.as_bytes().iter().any(u8::is_ascii_uppercase) {
+        Cow::Owned(s.to_ascii_lowercase())
+    } else {
+        Cow::Borrowed(s)
+    }
+}
 
 pub type Hash = u64;
 
@@ -28,22 +65,24 @@ pub fn to_short_hash(hash: Hash) -> ShortHash {
 /// like `%2Faymt%2Faa%2F%3F` yield interior tokens (`2faymt`, `2faa`) instead of
 /// one last-token that `skip_last_token` would drop into the fallback bucket.
 #[inline]
-fn is_allowed_filter(ch: char) -> bool {
-    ch.is_alphanumeric()
+pub(crate) fn is_query_token(ch: char) -> bool {
+    // Query wildcard scopes match separators bytewise with ASCII classes.
+    ch.is_ascii_alphanumeric()
 }
 
-/// A fixed-size array-like vector of hashes with maximum capacity of 256.
-/// Used instread of Vec<Hash> to avoid heap allocations.
-pub(crate) type TokensBuffer = ArrayVec<Hash, 256>;
+pub(crate) const TOKEN_CAPACITY: usize = 256;
+/// Bound the longer scan when URL words fill the inline buffer.
+pub(crate) const MAX_URL_TOKENS: usize = 4096;
+/// A fixed-size array of hashes to avoid heap allocations.
+pub(crate) type TokensBuffer = ArrayVec<Hash, TOKEN_CAPACITY>;
 
-fn fast_tokenizer_no_regex(
+pub(crate) fn tokenize_filter_to(
     pattern: &str,
-    is_allowed_code: &dyn Fn(char) -> bool,
+    is_allowed_code: fn(char) -> bool,
     skip_first_token: bool,
     skip_last_token: bool,
     tokens_buffer: &mut TokensBuffer,
 ) {
-    // let mut tokens_buffer_index = 0;
     let mut inside: bool = false;
     let mut start = 0;
     let mut preceding_ch: Option<char> = None; // Used to check if a '*' is not just before a token
@@ -80,12 +119,16 @@ fn fast_tokenizer_no_regex(
     }
 }
 
-pub(crate) fn tokenize_pooled(pattern: &str, tokens_buffer: &mut TokensBuffer) {
-    fast_tokenizer_no_regex(pattern, &is_allowed_filter, false, false, tokens_buffer);
+/// A literal '*' separates URL tokens. Only filter patterns use it to
+/// suppress adjacent tokens that could match part of a longer word.
+pub(crate) fn url_tokens(url: &str, allowed: fn(char) -> bool) -> impl Iterator<Item = Hash> + '_ {
+    url.split(move |ch| !allowed(ch))
+        .filter(|token| token.len() > 1)
+        .map(fast_hash)
 }
 
 pub(crate) fn tokenize_to(pattern: &str, tokens_buffer: &mut TokensBuffer) {
-    fast_tokenizer_no_regex(pattern, &is_allowed_filter, false, false, tokens_buffer);
+    tokenize_filter_to(pattern, char::is_alphanumeric, false, false, tokens_buffer);
 }
 
 #[cfg(test)]
@@ -97,26 +140,12 @@ pub(crate) fn tokenize_filter(
     let mut tokens_buffer = TokensBuffer::default();
     tokenize_filter_to(
         pattern,
+        char::is_alphanumeric,
         skip_first_token,
         skip_last_token,
         &mut tokens_buffer,
     );
     tokens_buffer.into_iter().collect()
-}
-
-pub(crate) fn tokenize_filter_to(
-    pattern: &str,
-    skip_first_token: bool,
-    skip_last_token: bool,
-    tokens_buffer: &mut TokensBuffer,
-) {
-    fast_tokenizer_no_regex(
-        pattern,
-        &is_allowed_filter,
-        skip_first_token,
-        skip_last_token,
-        tokens_buffer,
-    );
 }
 
 pub(crate) fn bin_lookup<T: Ord>(

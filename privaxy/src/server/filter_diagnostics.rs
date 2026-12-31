@@ -1,9 +1,7 @@
 //! Aggregate parser failures without retaining any rejected rule text.
 use crate::filter_list::{for_each_active_line, parse_options};
 use adblock::filters::{cosmetic::CosmeticFilterError, network::NetworkFilterError as Network};
-use adblock::lists::{
-    parse_filter_detailed, FilterParseError as ParseError, FilterRejection, ParsedLine,
-};
+use adblock::lists::{FilterParseError as ParseError, FilterParser, FilterRejection, ParsedLine};
 use serde::Serialize;
 use std::cmp::Reverse;
 use std::collections::BTreeMap;
@@ -16,9 +14,6 @@ pub(crate) fn reason(failure: &FilterRejection<'_>) -> String {
     match &failure.error {
         ParseError::Network(Network::RegexParsingError(_)) => {
             "network filter error: invalid regular expression".into()
-        }
-        ParseError::Network(Network::RemoveparamRegexUnsupported) => {
-            "network filter error: unsupported nonliteral removeparam".into()
         }
         // The legacy parser uses "unrecognised option" for invalid methods too.
         ParseError::Network(Network::UnrecognisedOption) if failure.option == Some("method") => {
@@ -146,8 +141,10 @@ fn category(error: &ParseError, option: Option<&str>) -> &'static str {
         Response("$replace requires a trusted source" | "$jsonprune requires a trusted source") => {
             "permission"
         }
-        RemoveparamRegexUnsupported | NoSupportedDomains => "unsupported_value",
-        EmptyRemoveparam | EmptyRedirection | RedirectionUrlInvalid => "invalid_value",
+        UnsupportedRemoveparam | RemoveparamRegexLimit | NoSupportedDomains => "unsupported_value",
+        EmptyRemoveparam | InvalidRemoveparamRegex | EmptyRedirection | RedirectionUrlInvalid => {
+            "invalid_value"
+        }
         NegatedBadFilter
         | NegatedImportant
         | NegatedOptionMatchCase
@@ -159,7 +156,8 @@ fn category(error: &ParseError, option: Option<&str>) -> &'static str {
         | NegatedRemoveparam
         | GenericHideWithoutException
         | MethodWithGenerichide
-        | RemoveparamWithException
+        | UnsupportedRemoveparamScope
+        | UnindexableRemoveparamDestination
         | MultipleModifierOptions
         | CspWithContentType
         | MatchCaseWithoutFullRegex
@@ -203,14 +201,14 @@ impl Issue {
             option.map(|name| name.trim_start_matches('~')),
             exception,
         ) {
-            (ParseError::Network(Network::RemoveparamWithException), _, true) => {
-                Some("@@||example.test^$removeparam=key")
+            (ParseError::Network(Network::InvalidRemoveparamRegex), _, false) => {
+                Some("||example.test^$removeparam=/key/g")
             }
-            (ParseError::Network(Network::RemoveparamRegexUnsupported), _, false) => {
-                Some("||example.test^$removeparam=/^key/")
+            (ParseError::Network(Network::UnsupportedRemoveparam), _, false) => {
+                Some("||example.test^$removeparam=~key")
             }
             (ParseError::Network(Network::EmptyRemoveparam), _, false) => {
-                Some("||example.test^$removeparam")
+                Some("||example.test^$removeparam=")
             }
             (ParseError::Network(Network::EmptyRedirection), Some("redirect-rule"), true) => {
                 Some("@@||example.test^$redirect-rule")
@@ -269,8 +267,14 @@ pub fn diagnose(contents: &str, trusted: bool) -> Result<Report, String> {
         ..Default::default()
     };
     let mut counts = BTreeMap::<Issue, (usize, Vec<usize>)>::new();
+    let mut parser = FilterParser::default();
+    if contents.contains("badfilter") && contents.contains("removeparam=/") {
+        for_each_active_line(contents, |_, line| {
+            parser.note_disabled_query(line, options)
+        })?;
+    }
     let directives = for_each_active_line(contents, |number, line| {
-        match parse_filter_detailed(line, false, options) {
+        match parser.parse(line, false, options) {
             Ok(ParsedLine::Network(_)) => report.network += 1,
             Ok(ParsedLine::Cosmetic(_)) => report.cosmetic += 1,
             Err(FilterRejection {
@@ -340,10 +344,31 @@ mod tests {
     fn classifies_only_the_first_failure_until_it_is_fixed() {
         for (line, option, category) in [
             ("*$urlskip=1,removeparam", "urlskip", "unknown_option"),
-            ("*$removeparam", "removeparam", "invalid_value"),
-            ("*$removeparam=a.b", "removeparam", "unsupported_value"),
+            ("*$removeparam=", "removeparam", "invalid_value"),
+            ("*$removeparam=~key", "removeparam", "unsupported_value"),
+            ("||^$removeparam", "removeparam", "unsupported_combination"),
             (
-                "@@*$removeparam=key",
+                "@@||login.test:65536/callback?$removeparam",
+                "removeparam",
+                "unsupported_combination",
+            ),
+            (
+                "||[::1]:*/$removeparam",
+                "removeparam",
+                "unsupported_combination",
+            ),
+            (
+                "||*.$removeparam=track",
+                "removeparam",
+                "unsupported_combination",
+            ),
+            (
+                "@@||\u{200b}$removeparam",
+                "removeparam",
+                "unsupported_combination",
+            ),
+            (
+                "@@*$~removeparam=key",
                 "removeparam",
                 "unsupported_combination",
             ),
@@ -364,8 +389,8 @@ mod tests {
     #[test]
     fn synthetic_examples_reproduce_the_reported_failure() {
         let input = [
-            "@@*$removeparam=track",
-            "*$removeparam=a.b",
+            "*$removeparam=/key/g",
+            "*$removeparam=~key",
             "*$removeparam=",
             "@@*$redirect-rule",
             "*$denyallow=asset.test",
@@ -381,6 +406,79 @@ mod tests {
             assert_eq!(replay.rejected, 1);
             assert!(replay.groups[0].issue == group.issue, "{example}");
         }
+    }
+
+    #[test]
+    fn unusable_destinations_are_reported_before_selector_reservation() {
+        let mut rules = String::new();
+        for n in 0..128 {
+            rules.push_str(&format!("*$removeparam=/^p{n}=/,to=com\n"));
+        }
+        rules.push_str("*$removeparam=/^code=/");
+        let report = diagnose(&rules, false).unwrap();
+        assert_eq!((report.rejected, report.network), (128, 1));
+        assert_eq!(report.groups.len(), 1);
+        assert_eq!(report.groups[0].issue.option, Some("to"));
+        assert_eq!(report.groups[0].lines, [1, 2, 3]);
+    }
+
+    #[test]
+    fn offline_and_runtime_distinguish_invalid_selectors_from_capacity() {
+        use adblock::{Engine, FilterSet};
+
+        for count in [127usize, 128, 129] {
+            for position in [0, count] {
+                let mut rules = (0..count)
+                    .map(|n| format!("*$removeparam=/^key{n}=/"))
+                    .collect::<Vec<_>>();
+                rules.insert(position, "*$removeparam=/a**/".into());
+                let contents = rules.join("\n");
+                let report = diagnose(&contents, false).unwrap();
+                assert_eq!(report.network, count.min(128));
+                assert_eq!(report.rejected, 1 + count.saturating_sub(128));
+                let invalid = report
+                    .groups
+                    .iter()
+                    .find(|g| g.issue.category == "invalid_value")
+                    .unwrap();
+                assert_eq!(invalid.lines, [position + 1]);
+                assert_eq!(invalid.issue.option, Some("removeparam"));
+
+                let mut set = FilterSet::new(true);
+                set.add_filter_list(contents, parse_options(false));
+                let mut runtime = BTreeMap::new();
+                let engine = Engine::new_with_filter_set_reporting(set, |_, failure| {
+                    *runtime.entry(reason(failure)).or_insert(0) += 1;
+                });
+                let offline = report
+                    .groups
+                    .into_iter()
+                    .map(|g| (g.issue.reason, g.count))
+                    .collect();
+                assert_eq!(runtime, offline, "{count} valid, invalid at {position}");
+                assert_eq!(
+                    engine.get_debug_info().source_info[0].network_filter_count as usize,
+                    report.network
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn query_budget_counts_only_live_actions_in_active_branches() {
+        let mut rules = String::new();
+        for n in 0..128 {
+            rules.push_str(&format!("*$removeparam=/^key{n}=/\n"));
+        }
+        rules.push_str("@@*$removeparam=/^exception=/\n*$removeparam=/^live=/\n");
+        rules.push_str("!#if false\n*$removeparam=/^key0=/,badfilter\n!#endif\n");
+        let report = diagnose(&rules, false).unwrap();
+        assert_eq!(report.rejected, 1);
+        assert_eq!(report.groups[0].issue.option, Some("removeparam"));
+        assert_eq!(report.groups[0].lines, [130]);
+        rules.push_str("*$removeparam=/^key0=/,badfilter\n");
+        let report = diagnose(&rules, false).unwrap();
+        assert_eq!((report.rejected, report.network), (0, 131));
     }
 
     #[test]

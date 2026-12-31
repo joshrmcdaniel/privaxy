@@ -3,7 +3,7 @@
 use std::convert::TryFrom;
 
 use crate::filters::cosmetic::{CosmeticFilter, CosmeticFilterError};
-use crate::filters::network::{NetworkFilter, NetworkFilterError};
+use crate::filters::network::{NetworkFilter, NetworkFilterError, NetworkFilterMaskHelper};
 use crate::resources::PermissionMask;
 
 use itertools::{Either, Itertools};
@@ -85,6 +85,7 @@ impl Default for ParseOptions {
 
 #[derive(Clone)]
 pub(crate) struct ListSource {
+    custom: bool,
     pub(crate) list_text: String,
     pub(crate) parse_options: ParseOptions,
     pub(crate) metadata: FilterListMetadata,
@@ -248,6 +249,7 @@ impl FilterSet {
             FilterFormat::Hosts => FilterListMetadata::default(),
         };
         self.list_sources.push(ListSource {
+            custom: false,
             list_text,
             parse_options: opts,
             metadata: metadata.clone(),
@@ -256,6 +258,18 @@ impl FilterSet {
             source_index: self.list_sources.len() - 1,
             metadata,
         }
+    }
+
+    /// Give operator-supplied query selectors first use of the engine budget.
+    /// Keep the original source order for all other matching and diagnostics.
+    pub fn add_custom_filter_list(
+        &mut self,
+        list_text: String,
+        opts: ParseOptions,
+    ) -> AddedFiltersRecord {
+        let record = self.add_filter_list(list_text, opts);
+        self.list_sources[record.source_index].custom = true;
+        record
     }
 
     /// Adds a collection of filter rules to this `FilterSet`. Filters that cannot be parsed
@@ -272,6 +286,7 @@ impl FilterSet {
             acc
         });
         self.list_sources.push(ListSource {
+            custom: false,
             list_text,
             parse_options: opts,
             metadata: FilterListMetadata::default(),
@@ -475,7 +490,7 @@ pub fn parse_filter<'a>(
     debug: bool,
     opts: ParseOptions,
 ) -> Result<ParsedLine<'a>, FilterParseError> {
-    parse_filter_inner(line, debug, opts, &mut None)
+    parse_filter_detailed(line, debug, opts).map_err(|failure| failure.error)
 }
 
 /// The first failure, with the offending network option when applicable.
@@ -491,12 +506,119 @@ pub fn parse_filter_detailed<'a>(
     debug: bool,
     opts: ParseOptions,
 ) -> Result<ParsedLine<'a>, FilterRejection<'a>> {
-    let mut option = None;
-    parse_filter_inner(line, debug, opts, &mut option)
-        .map_err(|error| FilterRejection { error, option })
+    FilterParser::default().parse(line, debug, opts)
 }
 
-fn parse_filter_inner<'a>(
+/// Reuse one parser across the sources of a snapshot so repeated query
+/// expressions compile once and share a single memory budget.
+#[derive(Default)]
+pub struct FilterParser {
+    pub(crate) patterns: crate::filters::removeparam::PatternBuilder,
+    disabled: std::collections::HashSet<crate::utils::Hash>,
+}
+
+impl FilterParser {
+    // Only overloaded snapshots need a preliminary pass. Scan for the exact
+    // introducer the parser recognizes. No rule text is retained.
+    pub(crate) fn for_sources(sources: &[ListSource]) -> Self {
+        let mut parser = Self::default();
+        if sources
+            .iter()
+            .flat_map(|s| s.list_text.matches("removeparam=/"))
+            .nth(crate::filters::removeparam::MAX_PATTERNS)
+            .is_none()
+        {
+            return parser;
+        }
+        let mut sources: Vec<_> = sources
+            .iter()
+            .filter(|s| s.list_text.contains("removeparam=/"))
+            .collect();
+        // Stable allocation across subscription permutations without
+        // reordering the filters fed into any index.
+        sources.sort_unstable_by_key(|s| (!s.custom, s.list_text.as_str()));
+        for source in &sources {
+            if source.list_text.contains("badfilter") {
+                for line in source.list_text.lines() {
+                    parser.note_disabled_query(line, source.parse_options);
+                }
+            }
+        }
+        for source in sources {
+            for line in source
+                .list_text
+                .lines()
+                .filter(|s| s.contains("removeparam=/"))
+            {
+                if parser.patterns.full() {
+                    return parser;
+                }
+                if !line.trim_start().starts_with("@@") {
+                    let _ = parser.parse(line, false, source.parse_options);
+                }
+            }
+        }
+        parser
+    }
+
+    /// Feed active badfilter directives before parsing an offline list.
+    pub fn note_disabled_query(&mut self, line: &str, opts: ParseOptions) {
+        // A selector can itself contain ",badfilter,". Check the parsed
+        // options before touching the shared validation or admission state.
+        if line.contains("removeparam=/")
+            && line.trim_end().split(['$', ',']).any(|s| s == "badfilter")
+            && let Ok(ParsedLine::Network(filter)) =
+                parse_filter_syntax(line, false, opts, &mut None)
+            && filter.is_badfilter()
+            && self.register(&filter).is_ok()
+        {
+            self.record_badfilter(&filter);
+        }
+    }
+
+    pub(crate) fn record_badfilter(&mut self, filter: &NetworkFilter<'_>) {
+        if filter.is_removeparam() && filter.is_badfilter() {
+            self.disabled.insert(filter.get_id());
+        }
+    }
+
+    pub(crate) fn register(
+        &mut self,
+        filter: &NetworkFilter<'_>,
+    ) -> Result<(), NetworkFilterError> {
+        if filter.is_removeparam()
+            && let Some(selector) = filter.modifier_option
+            && selector.starts_with('/')
+        {
+            let active = !filter.is_exception()
+                && !filter.is_badfilter()
+                && (self.disabled.is_empty() || !self.disabled.contains(&filter.get_id()));
+            self.patterns.register(selector, active)?;
+        }
+        Ok(())
+    }
+
+    pub fn parse<'a>(
+        &mut self,
+        line: &'a str,
+        debug: bool,
+        opts: ParseOptions,
+    ) -> Result<ParsedLine<'a>, FilterRejection<'a>> {
+        let mut option = None;
+        let parsed = parse_filter_syntax(line, debug, opts, &mut option)
+            .map_err(|error| FilterRejection { error, option })?;
+        if let ParsedLine::Network(filter) = &parsed {
+            self.register(filter).map_err(|error| FilterRejection {
+                error: error.into(),
+                option: Some("removeparam"),
+            })?;
+        }
+        Ok(parsed)
+    }
+}
+
+// Keep selector compilation in FilterParser so all passes use the same cache.
+fn parse_filter_syntax<'a>(
     line: &'a str,
     debug: bool,
     opts: ParseOptions,
@@ -511,7 +633,7 @@ fn parse_filter_inner<'a>(
     match opts.format {
         FilterFormat::Standard => match (detect_filter_type(filter), opts.rule_types) {
             (FilterType::Network, RuleTypes::All | RuleTypes::NetworkOnly) => {
-                NetworkFilter::parse_with_option(filter, debug, opts, option)
+                NetworkFilter::parse_syntax(filter, debug, opts, option)
                     .map(ParsedLine::Network)
                     .map_err(|e| e.into())
             }
@@ -611,8 +733,8 @@ fn detect_filter_type(filter: &str) -> FilterType {
 
     // "$$" and "##" inside a replacement are data, not cosmetic delimiters.
     if (filter.contains("$$") || filter.contains('#'))
-        && crate::filters::abstract_network::response_options_index(filter)
-            .is_some_and(|i| !filter[..i].contains('#'))
+        && crate::filters::abstract_network::modifier_options_index(filter)
+            .is_some_and(|(i, _)| !filter[..i].contains('#'))
     {
         return FilterType::Network;
     }

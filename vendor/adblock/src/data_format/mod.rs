@@ -8,7 +8,7 @@
 //! The current .dat file format:
 //! 1. magic (4 bytes)
 //! 2. DAT format version (1 byte)
-//! 3. padding (3 bytes), which aligns the data to 8 bytes
+//! 3. target pointer width, endianness and one padding byte
 //! 4. seahash of the data (8 bytes)
 //! 5. crate version (16 bytes, NUL-padded `CARGO_PKG_VERSION`)
 //! 6. data (the rest of the file)
@@ -22,8 +22,11 @@ const ADBLOCK_RUST_DAT_MAGIC: [u8; 4] = [0xd1, 0xd9, 0x3a, 0xaf];
 
 /// The version of the data format.
 /// If the data format version is incremented, the data is considered as incompatible.
-// Private format. Stock 0.14.0 (11) has no response indexes or permissions.
-const ADBLOCK_RUST_DAT_VERSION: u8 = 0x8b;
+// Older indexes can omit blocks and exceptions with a leading ']' in a regex class.
+const ADBLOCK_RUST_DAT_VERSION: u8 = 0x95;
+// The serialized lookup tables use native-width FxHash. Tag the reserved
+// header bytes so incompatible engines rebuild the tables from list text.
+const TARGET: [u8; 2] = [usize::BITS as u8, cfg!(target_endian = "big") as u8];
 
 /// Offset of the 8-byte seahash checksum within the serialized header.
 const HASH_OFFSET: usize = ADBLOCK_RUST_DAT_MAGIC.len() + 1 + 3;
@@ -62,6 +65,10 @@ pub enum DeserializationError {
     /// regenerated from list text instead.
     #[error("version mismatch")]
     VersionMismatch(u8),
+    #[error("incompatible engine target")]
+    IncompatibleTarget,
+    #[error("cannot restore query selector or hostname restriction")]
+    InvalidQuerySelector,
     /// The serialized data payload was not a valid flatbuffer format.
     #[error("flatbuffer parsing error")]
     FlatBufferParsingError(flatbuffers::InvalidFlatbuffer),
@@ -72,6 +79,7 @@ pub(crate) fn serialize_dat_file(data: &[u8]) -> Vec<u8> {
     let hash = seahash::hash(data).to_le_bytes();
     serialized.extend_from_slice(&ADBLOCK_RUST_DAT_MAGIC);
     serialized.push(ADBLOCK_RUST_DAT_VERSION);
+    serialized.extend_from_slice(&TARGET);
     serialized.resize(HASH_OFFSET, 0);
     serialized.extend_from_slice(&hash);
     serialized.extend_from_slice(&ADBLOCK_RUST_PKG_VERSION);
@@ -102,6 +110,9 @@ pub(crate) fn deserialize_dat_file(
     let version = serialized[ADBLOCK_RUST_DAT_MAGIC.len()];
     if version != ADBLOCK_RUST_DAT_VERSION {
         return Err(DeserializationError::VersionMismatch(version));
+    }
+    if serialized[5..7] != TARGET {
+        return Err(DeserializationError::IncompatibleTarget);
     }
     let data = &serialized[HEADER_PREFIX_LENGTH..];
 

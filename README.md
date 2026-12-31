@@ -134,17 +134,109 @@ for the measured gaps and test fixtures.
 
 ### Removing query parameters
 
-`||example.test/api?$removeparam=track,xhr` removes every nonempty
-`track=value` pair from matching XHR requests. Keys are case sensitive and
-may contain ASCII letters, digits, underscores and hyphens. Bare keys and
-empty values stay in place. Without an explicit request type, the engine
-applies `$removeparam` to documents, subdocuments and XHR.
+Privaxy supports a subset of the
+[uBlock Origin](https://github.com/gorhill/uBlock/wiki/Static-filter-syntax#removeparam)
+and [AdGuard](https://adguard.com/kb/general/ad-filtering/create-own-filters/#removeparam-modifier)
+`$removeparam` syntax. These examples work with either list format.
+
+| Rule | Effect |
+| --- | --- |
+| `||example.test/api?$removeparam=track,xhr` | Remove every nonempty `track=value` pair from matching XHR requests. |
+| `@@||example.test/api?keep=$removeparam=track` | Cancel the literal `track` rule on this path when the query begins with `keep=`. Other removals still apply. |
+| `||example.test^$removeparam=/^tag=ad$/i` | Remove pairs like `tag=ad` and `TAG=Ad`. Keep `tag=admin`. |
+| `@@||example.test/cart?$removeparam=/^tag=ad$/i` | Cancel that exact regex on the cart. |
+| `||example.test/clean?$removeparam` | Strip the whole query, including bare keys and empty values. |
+| `@@||example.test/checkout?$removeparam` | Exempt checkout from all ordinary query removals. |
+
+Literal keys are case sensitive and allow ASCII letters, digits, underscores
+and hyphens. Literal rules preserve bare keys and empty values. Regexes see
+one `key=value` pair at a time. A bare key becomes `key=` for matching.
+Following [uBO's query handling](https://github.com/gorhill/uBlock/blob/master/src/js/static-net-filtering.js#L5135-L5207),
+Privaxy keeps the raw key and decodes percent escapes in the value once.
+Invalid escapes or invalid UTF-8 leave the value unchanged. A plus stays a
+plus. Surviving parameters keep their order, duplicates and original encoding.
+
+Without a request type, the rules apply to documents, subdocuments and XHR.
+Use `method=GET`, `method=HEAD` or `method=POST` to restrict the method.
+`method=~GET` includes every other method, including PUT and PATCH.
+A scoped exception cancels the identical
+selector, including regex flags, across lists in either order. A named
+exception cannot protect a key from a different regex or a whole-query
+rule. An `important` action overrides ordinary exceptions. An `important`
+exception wins a tie. Blocking exceptions are independent.
+
+**Check signed URLs and sign-in flows before enabling broad rules.**
+Changing even one parameter can invalidate a signature. Bare `$removeparam`
+can erase OAuth `code` and `state`. An unanchored regex can match inside a
+decoded `redirect_uri` and remove that whole parameter. To preserve an
+ordinary callback query, add a scoped exception such as
+`@@||login.test/callback?$removeparam`. This also covers `LOGIN.Test` and
+`login.test.`. Matching ignores hostname case and the trailing DNS dot.
+The forwarded request keeps the original host and port. There is no
+automatic exemption for signed or authenticated requests.
+
+Literal URL prefixes can include an opening bracket. For example,
+`@@/auth?ids[$removeparam` protects the entire query on
+`/auth?ids[]=a&state=S`. The bracket is part of the prefix.
+
+To match a query parameter literally named `$removeparam`, include its
+value and a separate option list. For example,
+`/api?$removeparam=id$xhr` blocks matching XHR requests and
+`/api?$removeparam=id$removeparam=track` removes only `track`.
+This syntax works immediately after `?` or a query's `&` when the value
+contains only ASCII letters, digits, underscores or hyphens. Without
+the second option list, `/api?$removeparam=id` removes the key `id`.
+
+A query rule starting with `||` needs a hostname that remains nonempty
+after internationalized domain name processing. For an unrestricted
+rule, use `*$removeparam` or `$removeparam`. A terminal rule such as
+`||shop.test^$removeparam` applies to `shop.test` and its subdomains.
+It leaves `shop.test.notshop.test` untouched.
+
+For subdomains only, use `||*.shop.test^$removeparam=track`. The leading
+`*.` requires at least one subdomain and a literal DNS suffix. Partial
+leading wildcards such as `||*shop.test` and multiple hostname wildcards
+after `||*.` are unsupported.
+
+Include a non-default port before a callback path, for example
+`@@||login.test:8443/callback?$removeparam`. This exception leaves the
+same path on other ports subject to removal. An explicit `:443` matches
+HTTPS with an omitted port, as does `:80` for HTTP. Use brackets around
+IPv6 addresses, as in `@@||[::1]:8443/callback?$removeparam`. Ports must
+be decimal numbers from 1 through 65535. Port wildcards are unsupported.
+
+The `domain=`, `from=` and `to=` options accept hostnames with underscores
+and bracketed IPv6 addresses without ports, such as `from=store_app.test`
+and `to=[::1]`. Compressed and expanded spellings of the same IPv6 address
+match the same rules and count as first-party for `1p` and `3p` checks.
+
+Regex selectors use a restricted ASCII grammar with optional `i`. Escape a
+slash as `\/`. Explicit `$removeparam=`, inverted selectors, lookaround,
+backreferences, inline flags and nested repetition reject the rule, as do
+counts over 32. URL scopes support ordinary wildcards and separators.
+Full-URL regexes and backslash escapes in URL scopes reject the rule.
+Domain lists containing unsupported wildcards
+such as `brand.*` are rejected in full. On upgrade this can stop a previously
+effective literal removal on the other domains in the same rule.
+
+In a mixed destination list like `to=shop.test|CO.UK`, removal applies only
+to the specific destination. An action restricted to public suffixes alone
+needs another index key, such as a hostname or a literal parameter name.
+The diagnostic command reports unusable restrictions under `to`.
+
+Custom actions have priority for the 128 distinct active regex slots shared
+by all lists. Each pattern can contain up to 512 bytes. Requests exceeding the
+[matching limits](vendor/adblock/PRIVAXY.md#query-parameter-removal)
+keep their original URL.
 
 Privaxy matches rules and records requests using the original URL. Blocks
 and local resource redirects take priority. For a forwarded request, Privaxy
 applies the engine's query change once, keeping the method, body, path and
 destination, including any CONNECT pin. A configured DNS-over-HTTPS redirect
 takes precedence and uses the original DNS request.
+
+See the [Phase 2 compatibility report](docs/filter-compatibility-phase-2.md)
+for upgrade considerations, subscription comparisons and test results.
 
 ### Response body filters
 
