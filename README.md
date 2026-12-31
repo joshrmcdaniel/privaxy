@@ -125,6 +125,13 @@ warnings do not mean the whole list failed to load. Filter syntax and browser
 integration still differ from the uBO extension, so list compatibility does not
 guarantee identical results on every video site.
 
+To investigate a warning, run `privaxy filters diagnose rules.txt` on a
+local copy of the expanded list. Add `--trusted` for an official uBO list
+or your custom rules. The [offline report](docs/cli.md#diagnosing-filter-rules)
+groups rejections by their first failure and points to the original line
+numbers. See the [compatibility baseline](docs/filter-compatibility-baseline.md)
+for the measured gaps and test fixtures.
+
 ### Removing query parameters
 
 `||example.test/api?$removeparam=track,xhr` removes every nonempty
@@ -429,7 +436,7 @@ Run commands in a second shell as an authorized user. For a manual instance,
 use the same `PRIVAXY_BASE_PATH` or set `PRIVAXY_CONTROL_SOCKET` explicitly.
 Both builds include the [same CLI commands](docs/cli.md). Management
 commands exit if the daemon is unavailable. Only `config check` reads the
-saved configuration offline.
+saved configuration offline. `filters diagnose` reads a supplied file or stdin.
 
 ```sh
 privaxy status --json
