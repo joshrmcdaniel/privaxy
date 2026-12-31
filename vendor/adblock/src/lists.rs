@@ -475,6 +475,33 @@ pub fn parse_filter<'a>(
     debug: bool,
     opts: ParseOptions,
 ) -> Result<ParsedLine<'a>, FilterParseError> {
+    parse_filter_inner(line, debug, opts, &mut None)
+}
+
+/// The first failure, with the offending network option when applicable.
+/// The option borrows untrusted input (including any negation). Do not log it.
+pub struct FilterRejection<'a> {
+    pub error: FilterParseError,
+    pub option: Option<&'a str>,
+}
+
+/// Parse with the same grammar as `parse_filter`, preserving option context on failure.
+pub fn parse_filter_detailed<'a>(
+    line: &'a str,
+    debug: bool,
+    opts: ParseOptions,
+) -> Result<ParsedLine<'a>, FilterRejection<'a>> {
+    let mut option = None;
+    parse_filter_inner(line, debug, opts, &mut option)
+        .map_err(|error| FilterRejection { error, option })
+}
+
+fn parse_filter_inner<'a>(
+    line: &'a str,
+    debug: bool,
+    opts: ParseOptions,
+    option: &mut Option<&'a str>,
+) -> Result<ParsedLine<'a>, FilterParseError> {
     let filter = line.trim();
 
     if filter.is_empty() {
@@ -484,7 +511,7 @@ pub fn parse_filter<'a>(
     match opts.format {
         FilterFormat::Standard => match (detect_filter_type(filter), opts.rule_types) {
             (FilterType::Network, RuleTypes::All | RuleTypes::NetworkOnly) => {
-                NetworkFilter::parse(filter, debug, opts)
+                NetworkFilter::parse_with_option(filter, debug, opts, option)
                     .map(ParsedLine::Network)
                     .map_err(|e| e.into())
             }

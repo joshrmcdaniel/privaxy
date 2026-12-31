@@ -149,7 +149,10 @@ async fn subscription_refresh_toggle_custom_filters_and_sighup() {
     check(r#"{"ads":1,"sponsor":2,"label":"new"}"#).await;
 
     // Restore the enabled subscription and edit the custom filter on disk.
-    cfg.custom_filters = vec!["/api?$replace=/old/reloaded/".into()];
+    cfg.custom_filters = vec![
+        "/api?$replace=/old/reloaded/".into(),
+        "/api?$urlskip=1".into(),
+    ];
     cfg.save().await.unwrap();
     fixture.signal("-HUP");
     check(r#"{"ads":1,"label":"reloaded"}"#).await;

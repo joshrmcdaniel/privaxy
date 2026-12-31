@@ -15,25 +15,34 @@ use std::{
     path::Path,
 };
 
-fn read(reader: impl Read) -> Result<String> {
+fn read(reader: impl Read, limit: usize) -> Result<String> {
     let mut text = String::new();
     reader
-        .take(MAX_FRAME as u64 + 1)
+        .take(limit as u64 + 1)
         .read_to_string(&mut text)
         .map_err(|_| Error::usage("Expected readable UTF-8 input"))?;
-    if text.len() > MAX_FRAME {
-        return Err(Error::usage("Input exceeds the control frame limit"));
+    if text.len() > limit {
+        return Err(Error::usage(format!("Input exceeds {limit} bytes")));
     }
     Ok(text)
 }
 
 pub fn text(path: &Path) -> Result<String> {
+    read_path(path, MAX_FRAME)
+}
+
+pub fn filter_list(path: &Path) -> Result<String> {
+    read_path(path, privaxy::configuration::MAX_FILTER_LIST_BYTES)
+}
+
+fn read_path(path: &Path, limit: usize) -> Result<String> {
     if path == Path::new("-") {
-        return read(io::stdin().lock());
+        return read(io::stdin().lock(), limit);
     }
     read(
         std::fs::File::open(path)
             .map_err(|err| Error::usage(format!("Cannot open input file: {err}")))?,
+        limit,
     )
 }
 
@@ -54,7 +63,7 @@ fn private(path: &Path) -> Result<String> {
             "Use a regular file you own with mode 0600 or 0400",
         ));
     }
-    read(file)
+    read(file, MAX_FRAME)
 }
 
 pub fn password(path: &Path) -> Result<String> {
@@ -248,6 +257,13 @@ pub fn pac(mut patch: Object, current: Value) -> Result<UpdatePacRequest> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn input_limits_apply_to_bytes_and_reject_invalid_utf8() {
+        assert_eq!(read("ä".as_bytes(), 2).unwrap(), "ä");
+        assert_eq!(read("abc".as_bytes(), 2).unwrap_err().code, 2);
+        assert_eq!(read(&[0xff][..], 2).unwrap_err().code, 2);
+    }
 
     #[test]
     fn url_input_allows_one_line_with_an_optional_line_ending() {

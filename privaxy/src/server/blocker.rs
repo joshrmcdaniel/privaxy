@@ -1,4 +1,5 @@
 use crate::blocker_utils::{build_resource_from_file_contents, read_redirectable_resource_mapping};
+use crate::filter_diagnostics::{reason, summarize};
 use crate::filter_list::{parse_options, preprocess, FilterList, RESPONSE_PERMISSIONS};
 use crate::response_filter::Candidates;
 use adblock::lists::FilterSet;
@@ -115,39 +116,23 @@ fn build_engine(filters: Vec<FilterList>) -> Engine {
         // Submit each list intact. Network, response and cosmetic rules share
         // the same parser, permissions and rejection diagnostics.
         filter_set.add_filter_list(parsed.lines.join("\n"), options);
-        sources.push((filter.name, options));
+        sources.push((filter.name, BTreeMap::<String, usize>::new()));
     }
 
-    let mut adblock_engine = Engine::new_with_filter_set(filter_set);
+    let mut adblock_engine = Engine::new_with_filter_set_reporting(filter_set, |index, failure| {
+        *sources[index].1.entry(reason(failure)).or_default() += 1;
+    });
     let debug = adblock_engine.get_debug_info();
     for modifier in debug.disabled_response_modifiers {
         log::warn!("{modifier} rule limit exceeded, disabling this modifier for this snapshot");
     }
-    for (source, (name, options)) in debug.source_info.into_iter().zip(sources) {
+    for (source, (name, counts)) in debug.source_info.into_iter().zip(sources) {
         let unsupported = source.parse_error;
         if unsupported == 0 {
             continue;
         }
-        let mut rejection_reasons = BTreeMap::<String, usize>::new();
-        // Reparse only rejected rules to obtain the individual error reasons.
-        for line in source.invalid_lines {
-            if let Err(error) = adblock::lists::parse_filter(&line, false, options) {
-                // Regex errors can include private URLs from custom filters.
-                let reason = match error {
-                    adblock::lists::FilterParseError::Network(
-                        adblock::filters::network::NetworkFilterError::RegexParsingError(_),
-                    ) => "network filter error: invalid regular expression".to_owned(),
-                    error => error.to_string(),
-                };
-                *rejection_reasons.entry(reason).or_default() += 1;
-            }
-        }
         let supported = source.network_filter_count + source.cosmetic_filter_count;
-        let reasons = rejection_reasons
-            .iter()
-            .map(|(reason, count)| format!("{count} {reason}"))
-            .collect::<Vec<_>>()
-            .join("; ");
+        let reasons = summarize(counts);
         log::warn!(
             "Filter list '{name}': loaded {supported} rules; skipped {unsupported} unsupported or invalid rules ({reasons})"
         );
@@ -330,6 +315,9 @@ impl FilterSnapshot {
         (result, candidates)
     }
 }
+
+#[cfg(test)]
+mod compatibility_tests;
 
 #[cfg(test)]
 mod tests {

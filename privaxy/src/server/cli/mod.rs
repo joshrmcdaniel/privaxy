@@ -115,6 +115,15 @@ impl Client {
                 .map_err(|err| Error::new(1, err))?;
             return output::Format::Other.print(serde_json::json!({"valid": true}), self.json);
         }
+        if let Command::Filters {
+            action: Some(Filters::Diagnose { file, trusted }),
+        } = command
+        {
+            let contents = input::filter_list(&file)?;
+            let report = privaxy::filter_diagnostics::diagnose(&contents, trusted)
+                .map_err(|error| Error::new(1, error))?;
+            return output::diagnostics(&report, self.json);
+        }
         let operation = self.operation(command).await?;
         self.execute(operation).await
     }
@@ -227,6 +236,7 @@ impl Filters {
         let enabled = matches!(self, Filters::Enable { .. });
         Ok(match self {
             Filters::List => Op::Filters,
+            Filters::Diagnose { .. } => unreachable!("offline command"),
             Filters::Status => Op::FilterStatus,
             Filters::Failures => Op::FilterFailures,
             Filters::Refresh => Op::RefreshFilters,

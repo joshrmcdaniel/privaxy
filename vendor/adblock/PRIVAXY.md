@@ -9,6 +9,15 @@ The upstream [MPL-2.0 license](LICENSE) applies.
 
 ## Changes to review on upgrade
 
+- `lists::parse_filter_detailed` reports the first failure with a borrowed
+  option token. Combined options use canonical names after alias resolution.
+  Treat the token as untrusted input. Privaxy's [offline diagnostics](../../docs/cli.md#diagnosing-filter-rules)
+  allowlist public spellings. The ordinary parser keeps its existing error types.
+- `Engine::new_with_filter_set_reporting` reports each rejection once during
+  compilation. It keeps accepted rule locations and source counts, and omits
+  the optional rejected-text vector. The ordinary constructor still supports
+  debug snapshots containing rejected lines. Both use the same schema and
+  version. The round-trip test checks both paths.
 - FlatBuffers stores numeric indexes in little-endian order. On big-endian
   targets the token and domain lookups use the vector's scalar reader for
   each comparison. Little-endian hosts retain the borrowed slice. The bytes

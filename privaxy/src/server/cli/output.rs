@@ -33,6 +33,42 @@ fn json(out: &mut dyn Write, value: &impl serde::Serialize) -> io::Result<()> {
     writeln!(out)
 }
 
+pub fn diagnostics(report: &privaxy::filter_diagnostics::Report, machine: bool) -> Result<()> {
+    if machine {
+        return write(|out| json(out, report));
+    }
+    write(|out| {
+        let trust = if report.trusted {
+            "trusted"
+        } else {
+            "untrusted"
+        };
+        writeln!(out, "Parsed as {trust}  network={}  cosmetic={}  rejected={}  ignored={}  unknown_conditions={}",
+            report.network, report.cosmetic, report.rejected, report.ignored, report.unknown_conditions)?;
+        for group in &report.groups {
+            let issue = &group.issue;
+            let kind = if issue.exception {
+                "exception"
+            } else {
+                "action"
+            };
+            write!(
+                out,
+                "{}  {kind}  {}  {}  lines={:?}",
+                group.count, issue.category, issue.reason, group.lines
+            )?;
+            if let Some(option) = issue.option {
+                write!(out, "  option=${option}")?;
+            }
+            if let Some(example) = issue.example {
+                write!(out, "  example={example}")?;
+            }
+            writeln!(out)?;
+        }
+        Ok(())
+    })
+}
+
 // Untrusted log and request fields must not send terminal control sequences.
 pub fn clean(text: &str) -> String {
     let mut result = String::with_capacity(text.len());

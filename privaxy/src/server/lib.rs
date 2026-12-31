@@ -8,6 +8,7 @@ mod cert;
 pub mod configuration;
 mod control;
 mod events;
+pub mod filter_diagnostics;
 mod filter_list;
 mod gui_url;
 pub mod logging;

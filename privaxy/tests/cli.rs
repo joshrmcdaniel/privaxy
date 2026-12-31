@@ -98,6 +98,56 @@ async fn ready(f: &Fixture, port: u16, headless: bool) {
     .expect("proxy not ready");
 }
 
+async fn offline_diagnostics(f: &Fixture) {
+    let rules = concat!(
+        "! https://user:secret@private.test/list\n",
+        "||private.test/path?key=secret$privatetoken=secret\n",
+        "@@||private.test^$removeparam=secret\n",
+        "||private.test^$replace=/secret/new/\n",
+        "||private.test^$denyallow=secret.test,urlskip=1\n",
+    );
+    let report = run(
+        cli(f, &["filters", "diagnose", "-", "--json"]),
+        Some(rules),
+        0,
+    )
+    .await;
+    let data: Value = serde_json::from_slice(&report.stdout).unwrap();
+    assert_eq!(data["trusted"], false);
+    assert_eq!(data["rejected"], 4);
+    let groups = data["groups"].as_array().unwrap();
+    assert!(groups.iter().any(|g| g["option"] == "redacted"));
+    assert!(groups
+        .iter()
+        .any(|g| g["option"] == "denyallow" && g["lines"] == json!([5])));
+    assert!(groups.iter().any(|g| g["category"] == "permission"));
+    assert!(groups
+        .iter()
+        .any(|g| g["exception"] == true && g["option"] == "removeparam"));
+
+    let file = f.home.join("private-rules.txt");
+    fs::write(&file, rules).unwrap();
+    let text = raw(
+        f,
+        &["filters", "diagnose", file.to_str().unwrap(), "--trusted"],
+    )
+    .await;
+    assert!(String::from_utf8_lossy(&text).contains("network=1  cosmetic=0  rejected=3"));
+    let error = run(
+        cli(f, &["filters", "diagnose", "-"]),
+        Some("!#include https://private.test/secret"),
+        1,
+    )
+    .await;
+    for output in [report.stdout, text, error.stderr] {
+        let output = String::from_utf8(output).unwrap();
+        for marker in ["private", "secret", "urlskip", "https://"] {
+            assert!(!output.contains(marker));
+        }
+    }
+    assert_eq!(fs::read_to_string(file).unwrap(), rules);
+}
+
 async fn offline(f: &Fixture, cfg: &mut Configuration) {
     let blank = f.home.join("blank");
     fs::create_dir(&blank).unwrap();
@@ -131,6 +181,7 @@ async fn offline(f: &Fixture, cfg: &mut Configuration) {
     .await;
     assert!(!String::from_utf8_lossy(&err.stderr).contains(marker));
     fs::write(&path, format!("key = {marker}")).unwrap();
+    offline_diagnostics(f).await;
     let err = run(cli(f, &["config", "check"]), None, 1).await;
     assert!(!String::from_utf8_lossy(&err.stderr).contains(marker));
     assert_eq!(

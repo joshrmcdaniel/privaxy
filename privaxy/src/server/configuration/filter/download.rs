@@ -4,12 +4,11 @@ use std::time::Duration;
 use url::Url;
 
 use super::super::{ConfigurationError, ConfigurationResult};
-use super::{validate_filter_content_type, validated_filter, Filter};
+use super::{validate_filter_content_type, validated_filter, Filter, MAX_FILTER_LIST_BYTES};
 use crate::filter_list::{is_trusted_source, preprocess_for_download};
 
 const MAX_FILES: usize = 64;
 const MAX_DEPTH: usize = 16;
-const MAX_BYTES: usize = 64 * 1024 * 1024;
 
 /// uBO includes must stay in the parent's directory or one of its descendants.
 /// Reject URL/encoding tricks before joining, including encoded path traversal.
@@ -96,7 +95,7 @@ impl Download<'_> {
         let mut bytes = Vec::new();
         while let Some(chunk) = response.chunk().await? {
             self.bytes = self.bytes.saturating_add(chunk.len());
-            if self.bytes > MAX_BYTES {
+            if self.bytes > MAX_FILTER_LIST_BYTES {
                 return Err(self.invalid("combined subscription exceeds 64 MiB"));
             }
             bytes.extend_from_slice(&chunk);
@@ -135,7 +134,7 @@ impl Download<'_> {
     }
 
     fn append(&self, output: &mut String, text: &str) -> ConfigurationResult<()> {
-        if output.len().saturating_add(text.len()) > MAX_BYTES {
+        if output.len().saturating_add(text.len()) > MAX_FILTER_LIST_BYTES {
             return Err(self.invalid("expanded subscription exceeds 64 MiB"));
         }
         output.push_str(text);
@@ -390,7 +389,7 @@ mod tests {
         let error = download.load(&filter.url).await.unwrap_err().to_string();
         assert!(error.contains("nesting exceeds"));
         download.ancestors.clear();
-        download.bytes = MAX_BYTES;
+        download.bytes = MAX_FILTER_LIST_BYTES;
         let error = download.load(&filter.url).await.unwrap_err().to_string();
         assert!(error.contains("64 MiB"));
         assert_eq!(server.requests.lock().unwrap().len(), 1);

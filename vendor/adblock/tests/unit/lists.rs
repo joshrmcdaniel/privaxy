@@ -3,6 +3,32 @@ mod tests {
     use super::super::*;
 
     #[test]
+    fn detailed_errors_use_parser_boundaries_and_first_failure() {
+        for (line, expected) in [
+            ("*$script,denyallow=site.test,urlskip=1", Some("denyallow")),
+            ("*$script,urlskip=1", Some("urlskip")),
+            ("*$~method=get", Some("~method")),
+            ("*$redirect=a,removeparam=k", Some("removeparam")),
+            ("*$csp,script", Some("csp")),
+            ("*$replace=/a,b/$1/,image", Some("replace")),
+            ("*$replace=/(a,b)/$1/,image", Some("image")),
+            ("*$jsonprune=$..ads,method=put", Some("method")),
+            ("*$replace=/a/b/,script,~xhr", Some("xmlhttprequest")),
+            ("/path/$replace=/a/b/,script", None),
+            ("site.test##^script", None),
+        ] {
+            let detailed = parse_filter_detailed(line, false, ParseOptions::default())
+                .err()
+                .expect(line);
+            let ordinary = parse_filter(line, false, ParseOptions::default())
+                .err()
+                .expect(line);
+            assert_eq!(detailed.error.to_string(), ordinary.to_string(), "{line}");
+            assert_eq!(detailed.option, expected, "{line}");
+        }
+    }
+
+    #[test]
     fn parse_hosts_style() {
         {
             let input = "www.malware.com";

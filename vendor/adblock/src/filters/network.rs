@@ -459,7 +459,10 @@ impl PartialOrd for NetworkFilter<'_> {
 }
 
 /// Ensure that no invalid option combinations were provided for a filter.
-fn validate_options(options: &[NetworkFilterOption<'_>]) -> Result<(), NetworkFilterError> {
+fn validate_options(
+    options: &[NetworkFilterOption<'_>],
+    failing_option: &mut Option<&str>,
+) -> Result<(), NetworkFilterError> {
     let mut has_csp = false;
     let mut has_content_type = false;
     let mut has_response = false;
@@ -477,12 +480,14 @@ fn validate_options(options: &[NetworkFilterOption<'_>]) -> Result<(), NetworkFi
             )
         {
             modifier_options += 1;
+            if modifier_options > 1 {
+                *failing_option = Some(option.name());
+                return Err(NetworkFilterError::MultipleModifierOptions);
+            }
         }
     }
-    if modifier_options > 1 {
-        return Err(NetworkFilterError::MultipleModifierOptions);
-    }
     if has_csp && has_content_type {
+        *failing_option = Some("csp");
         return Err(NetworkFilterError::CspWithContentType);
     }
     if has_response {
@@ -508,6 +513,7 @@ fn validate_options(options: &[NetworkFilterOption<'_>]) -> Result<(), NetworkFi
                     *on
                 }
                 _ => {
+                    *failing_option = Some(option.name());
                     return Err(NetworkFilterError::Response(
                         "unsupported or duplicate response option",
                     ));
@@ -517,6 +523,7 @@ fn validate_options(options: &[NetworkFilterOption<'_>]) -> Result<(), NetworkFi
                 .replace(enabled)
                 .is_some_and(|prior| prior != enabled)
             {
+                *failing_option = Some(option.name());
                 return Err(NetworkFilterError::Response(
                     "mixed positive and negative response types",
                 ));
@@ -636,7 +643,16 @@ impl<'a> NetworkFilter<'a> {
         debug: bool,
         opts: ParseOptions,
     ) -> Result<Self, NetworkFilterError> {
-        let parsed = AbstractNetworkFilter::parse(line, opts)?;
+        Self::parse_with_option(line, debug, opts, &mut None)
+    }
+
+    pub(crate) fn parse_with_option(
+        line: &'a str,
+        debug: bool,
+        opts: ParseOptions,
+        failing_option: &mut Option<&'a str>,
+    ) -> Result<Self, NetworkFilterError> {
+        let parsed = AbstractNetworkFilter::parse(line, opts, failing_option)?;
 
         // Represent options as a bitmask
         let mut mask: NetworkFilterMask = NetworkFilterMask::THIRD_PARTY
@@ -668,7 +684,7 @@ impl<'a> NetworkFilter<'a> {
         }
 
         if let Some(options) = parsed.options {
-            validate_options(&options)?;
+            validate_options(&options, failing_option)?;
 
             macro_rules! apply_content_type {
                 ($content_type:ident, $enabled:ident) => {
@@ -869,6 +885,7 @@ impl<'a> NetworkFilter<'a> {
                 return Err(NetworkFilterError::FullRegexUnsupported);
             }
         } else if !(mask & NetworkFilterMask::MATCH_CASE).is_empty() {
+            *failing_option = Some("match-case");
             return Err(NetworkFilterError::MatchCaseWithoutFullRegex);
         }
 
@@ -993,10 +1010,12 @@ impl<'a> NetworkFilter<'a> {
         let hostname_decoded = hostname.map(decode_hostname).transpose()?;
 
         if features_mask.contains(NetworkFilterFeaturesMask::GENERIC_HIDE) && !parsed.exception {
+            *failing_option = Some("generichide");
             return Err(NetworkFilterError::GenericHideWithoutException);
         }
 
         if features_mask.contains(NetworkFilterFeaturesMask::IS_REMOVEPARAM) && parsed.exception {
+            *failing_option = Some("removeparam");
             return Err(NetworkFilterError::RemoveparamWithException);
         }
 
@@ -1049,6 +1068,7 @@ impl<'a> NetworkFilter<'a> {
         if features_mask.contains(NetworkFilterFeaturesMask::GENERIC_HIDE)
             && mask.intersects(NetworkFilterMask::FROM_ANY_METHODS)
         {
+            *failing_option = Some("method");
             return Err(NetworkFilterError::MethodWithGenerichide);
         }
 
