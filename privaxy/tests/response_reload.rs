@@ -20,7 +20,8 @@ async fn subscription_refresh_toggle_custom_filters_and_sighup() {
     let url = format!("http://{}", origin.local_addr().unwrap());
     // A subscription can prune a key but cannot introduce a substitution.
     let (changes, current) = tokio::sync::watch::channel(
-        "/api?$replace=/old/untrusted/\n/api?$jsonprune=$..ads".to_owned(),
+        "/api?$replace=/old/untrusted/\n/api?$jsonprune=$..ads\n/echo?$removeparam=/^tag=/,xhr"
+            .to_owned(),
     );
     tokio::spawn(async move {
         while let Ok((tcp, _)) = origin.accept().await {
@@ -29,6 +30,11 @@ async fn subscription_refresh_toggle_custom_filters_and_sighup() {
             stream.read_line(&mut line).await.unwrap();
             let (mime, body) = if line.starts_with("GET /list ") {
                 ("text/plain", current.borrow().clone())
+            } else if line.starts_with("GET /echo") {
+                (
+                    "text/plain",
+                    line.split_ascii_whitespace().nth(1).unwrap().to_owned(),
+                )
             } else {
                 (
                     "application/json",
@@ -68,7 +74,19 @@ async fn subscription_refresh_toggle_custom_filters_and_sighup() {
         .await
         .unwrap_or_else(|_| panic!("proxy never returned {expected}"));
     };
+    let check_query = async |expected: &str| {
+        let response = client
+            .get(format!("{url}/echo?tag=a&keep=b"))
+            .header("sec-fetch-dest", "empty")
+            .send()
+            .await
+            .unwrap()
+            .error_for_status()
+            .unwrap();
+        assert_eq!(response.text().await.unwrap(), expected);
+    };
     check(r#"{"sponsor":2,"label":"old"}"#).await;
+    check_query("/echo?keep=b").await;
     let admin = reqwest::Client::builder()
         .no_proxy()
         .timeout(Duration::from_secs(5))
@@ -134,8 +152,17 @@ async fn subscription_refresh_toggle_custom_filters_and_sighup() {
     check_status(&["$jsonprune"]).await;
 
     // An ordinary list can suppress the trusted custom substitution by value.
-    refresh("/api?$jsonprune=$..sponsor\n@@/api?$replace=/old/new/".into()).await;
+    // Fill the regex allowance so the later custom regex has to take
+    // precedence over an actual subscription action on reload.
+    let mut subscription = String::from(
+        "/api?$jsonprune=$..sponsor\n@@/api?$replace=/old/new/\n/echo?$removeparam=/^tag=/,xhr",
+    );
+    for n in 0..127 {
+        subscription.push_str(&format!("\n/other?$removeparam=/^remote{n}=/"));
+    }
+    refresh(subscription).await;
     check(r#"{"ads":1,"label":"old"}"#).await;
+    check_query("/echo?keep=b").await;
     check_status(&[]).await;
     admin
         .put(format!("{api}/filters"))
@@ -147,15 +174,19 @@ async fn subscription_refresh_toggle_custom_filters_and_sighup() {
         .error_for_status()
         .unwrap();
     check(r#"{"ads":1,"sponsor":2,"label":"new"}"#).await;
+    check_query("/echo?tag=a&keep=b").await;
 
     // Restore the enabled subscription and edit the custom filter on disk.
     cfg.custom_filters = vec![
         "/api?$replace=/old/reloaded/".into(),
         "/api?$urlskip=1".into(),
+        "@@/echo?$removeparam=/^tag=/,xhr".into(),
+        "/echo?$removeparam=/^keep=/,xhr".into(),
     ];
     cfg.save().await.unwrap();
     fixture.signal("-HUP");
     check(r#"{"ads":1,"label":"reloaded"}"#).await;
+    check_query("/echo?tag=a").await;
     check_status(&[]).await;
     fixture.stop().await;
 }

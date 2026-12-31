@@ -147,6 +147,45 @@ fn matching_multiple_tokens_and_domains_selects_one_action_per_value() {
 }
 
 #[test]
+fn replacement_brackets_cannot_close_a_literal_url_prefix() {
+    let untrusted = ParseOptions {
+        response_permissions: masks(1, 1),
+        ..Default::default()
+    };
+    let trusted = ParseOptions {
+        permissions: PermissionMask::from_bits(1),
+        ..untrusted
+    };
+    for rule in ["/ads[$replace=/old/]/", "/ads[$xhr,replace=/old/]/"] {
+        let exception = format!("@@{rule}");
+        let denied = parse_filter(rule, false, untrusted).err().unwrap();
+        assert!(denied.to_string().contains("trusted"), "{rule}");
+        assert!(parse_filter(&exception, false, untrusted).is_ok());
+        for exempt in [false, true] {
+            let mut set = FilterSet::new(false);
+            set.add_filter_list(rule.to_owned(), trusted);
+            if exempt {
+                set.add_filter_list(exception.clone(), untrusted);
+            }
+            let engine = Engine::new_with_filter_set(set);
+            let mut restored = Engine::default();
+            restored.deserialize(&engine.serialize()).unwrap();
+            for engine in [&engine, &restored] {
+                let req = request("ads[0]?track=1", "xhr");
+                let actions = engine.get_response_actions(&req, masks(1, 1));
+                assert_eq!(actions.len(), usize::from(!exempt), "{rule}");
+                for req in [req, request("ads/app.js", "script")] {
+                    let result = engine.check_network_request(&req);
+                    assert!(!result.should_block(), "{rule}");
+                    assert!(result.exception.is_none());
+                    assert!(result.rewritten_url.is_none());
+                }
+            }
+        }
+    }
+}
+
+#[test]
 fn rejected_modifiers_never_become_ordinary_network_rules() {
     let invalid = [
         "*$jsonprune=$script",

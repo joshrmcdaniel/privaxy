@@ -1,5 +1,7 @@
 //! Contains structures needed to describe network requests.
 
+use std::borrow::Cow;
+use std::collections::HashSet;
 use thiserror::Error;
 
 use crate::url_parser;
@@ -100,6 +102,7 @@ pub struct Request {
     pub is_third_party: bool,
     pub url: String,
     pub hostname: String,
+    hostname_start: Option<usize>,
     pub(crate) hostname_hashes: Option<Vec<utils::Hash>>,
 
     pub(crate) source_hostname: String,
@@ -107,10 +110,19 @@ pub struct Request {
 
     pub(crate) url_lower_cased: String,
     pub(crate) request_tokens: Vec<utils::Hash>,
+    pub(crate) request_tokens_truncated: bool,
     pub(crate) original_url: String,
 }
 
 impl Request {
+    /// End of a matched hostname fragment in either spelling of the URL.
+    /// ASCII folding keeps the parser's byte offsets intact.
+    pub(crate) fn after_hostname(&self, case_sensitive: bool, end: usize) -> Option<&str> {
+        let rest = self.hostname.get(end..)?;
+        let offset = self.hostname_start? + end + usize::from(rest == ".");
+        self.get_url(case_sensitive).get(offset..)
+    }
+
     pub(crate) fn get_url(&self, case_sensitive: bool) -> &str {
         if case_sensitive {
             &self.url
@@ -125,6 +137,7 @@ impl Request {
         url: &str,
         schema: &str,
         hostname: &str,
+        hostname_start: Option<usize>,
         source_hostname: &str,
         third_party: bool,
         original_url: String,
@@ -154,21 +167,29 @@ impl Request {
             }
         }
 
-        let hostname_hashes = hostname_hashes_from_labels(hostname);
-        let source_hostname_hashes = hostname_hashes_from_labels(source_hostname);
+        // Both constructors must use the same DNS keys for hostname anchors,
+        // bucket hashes and domain IDs. Keep URL spelling for case-sensitive
+        // matches and for the original authority on a query rewrite.
+        let hostname = hostname.to_ascii_lowercase();
+        let source_hostname = source_hostname.to_ascii_lowercase();
+        let hostname_hashes = hostname_hashes_from_labels(&hostname);
+        let source_hostname_hashes = hostname_hashes_from_labels(&source_hostname);
 
         let url_lower_cased = url.to_ascii_lowercase();
+        let (request_tokens, request_tokens_truncated) = calculate_tokens(&url_lower_cased);
 
         Request {
             request_type,
             method,
             url: url.to_owned(),
-            hostname: hostname.to_owned(),
-            request_tokens: calculate_tokens(&url_lower_cased),
+            hostname,
+            hostname_start,
+            request_tokens,
+            request_tokens_truncated,
             url_lower_cased,
             hostname_hashes,
             source_hostname_hashes,
-            source_hostname: source_hostname.to_owned(),
+            source_hostname,
             is_third_party: third_party,
             is_http,
             is_https,
@@ -196,7 +217,7 @@ impl Request {
         let (source_domain, third_party) = if let Some(parsed_source) = &parsed_source {
             (
                 parsed_source.hostname(),
-                parsed_source.domain() != parsed_url.domain(),
+                !parsed_source.same_site(&parsed_url),
             )
         } else {
             ("", true)
@@ -207,6 +228,7 @@ impl Request {
             &parsed_url.url,
             parsed_url.schema(),
             parsed_url.hostname(),
+            Some(parsed_url.hostname_pos.0),
             source_domain,
             third_party,
             url.to_string(),
@@ -233,6 +255,7 @@ impl Request {
             url,
             schema,
             hostname,
+            preparsed_hostname_start(url, hostname),
             source_hostname,
             third_party,
             url.to_string(),
@@ -241,29 +264,79 @@ impl Request {
     }
 }
 
+// Preparsed callers supply the host, but no offset. Only the host in the
+// authority may anchor a path, even if the same word occurs in userinfo.
+fn preparsed_hostname_start(url: &str, hostname: &str) -> Option<usize> {
+    let rest = url
+        .strip_prefix("//")
+        .or_else(|| url.split_once(':')?.1.strip_prefix("//"))?;
+    let authority = rest.split(['/', '?', '#', '\\']).next()?;
+    let host_port = authority.rsplit('@').next()?;
+    let (host, port) = host_port.split_at_checked(hostname.len())?;
+    (host.eq_ignore_ascii_case(hostname) && (port.is_empty() || port.starts_with(':')))
+        .then_some(url.len() - rest.len() + authority.len() - host_port.len())
+}
+
 fn hostname_hashes_from_labels(hostname: &str) -> Option<Vec<utils::Hash>> {
     if hostname.is_empty() {
         return None;
     }
     let mut hashes = Vec::with_capacity(4);
-    hashes.extend(hostname_suffixes(hostname).map(utils::fast_hash));
+    hashes.extend(hostname_suffixes(hostname).map(|domain| utils::fast_hash(&domain)));
     Some(hashes)
 }
 
 /// The hostname and then each of its parent domains.
-pub(crate) fn hostname_suffixes(hostname: &str) -> impl Iterator<Item = &str> {
-    let parents = memchr::memchr_iter(b'.', hostname.as_bytes())
+pub(crate) fn hostname_suffixes(hostname: &str) -> impl Iterator<Item = Cow<'_, str>> {
+    // Both bucket hashes and domain IDs must ignore the DNS root label.
+    let hostname = hostname.strip_suffix('.').unwrap_or(hostname);
+    // Dots in a mapped IPv6 literal are part of the address, never DNS boundaries.
+    let (key, labels) = if hostname.starts_with('[') {
+        (utils::domain_key(hostname), "")
+    } else {
+        (Cow::Borrowed(hostname), hostname)
+    };
+    let parents = memchr::memchr_iter(b'.', labels.as_bytes())
         .map(move |dot| &hostname[dot + 1..])
-        .filter(|parent| !parent.is_empty());
-    std::iter::once(hostname).chain(parents)
+        .filter(|parent| !parent.is_empty())
+        .map(Cow::Borrowed);
+    std::iter::once(key).chain(parents)
 }
 
-fn calculate_tokens(url_lower_cased: &str) -> Vec<utils::Hash> {
+fn calculate_tokens(url_lower_cased: &str) -> (Vec<utils::Hash>, bool) {
+    let mut words = utils::url_tokens(url_lower_cased, char::is_alphanumeric);
     let mut tokens = utils::TokensBuffer::default();
-    utils::tokenize_pooled(url_lower_cased, &mut tokens);
-    // Add zero token as a fallback to wildcard rule bucket
+    let limit = utils::TOKEN_CAPACITY - 1;
+    tokens.extend(words.by_ref().take(limit));
+    if tokens.len() < limit {
+        tokens.push(0);
+        return (tokens.into_iter().collect(), false);
+    }
+    // Continue beyond the inline buffer to preserve late filter matches.
+    // Keep the first visit to each bucket, charging every scanned word
+    // against the same bound even when all the words are distinct.
+    let mut seen = HashSet::with_capacity(limit);
+    let mut tokens: Vec<_> = tokens
+        .into_iter()
+        .chain(words.by_ref().take(utils::MAX_URL_TOKENS - limit))
+        .filter(|&token| seen.insert(utils::to_short_hash(token)))
+        .collect();
+    let truncated = words.next().is_some();
+    if truncated && url_lower_cased.contains('*') {
+        // Before literal '*' became a URL separator, ordinary lists skipped
+        // adjacent words. Keep those original 255 lookups available even
+        // when thousands of newly eligible words fill the extended scan.
+        // Query editing still sees the truncation and leaves the URL alone.
+        let mut original = utils::TokensBuffer::default();
+        utils::tokenize_to(url_lower_cased, &mut original);
+        tokens.extend(
+            original
+                .into_iter()
+                .filter(|&t| seen.insert(utils::to_short_hash(t))),
+        );
+    }
     tokens.push(0);
-    tokens.into_iter().collect()
+    (tokens, truncated)
 }
 
 #[cfg(test)]

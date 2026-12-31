@@ -227,10 +227,18 @@ where
     }
 }
 
-impl RegexManager {
+/// Share the option and anchor checks between the ordinary network matcher
+/// and query scopes, which support only wildcards and separators.
+pub(crate) trait UrlPatternMatcher {
+    fn matches<'a, I>(&mut self, mask: NetworkFilterMask, filters: I, key: u64, url: &str) -> bool
+    where
+        I: Iterator<Item = &'a str> + ExactSizeIterator;
+}
+
+impl UrlPatternMatcher for RegexManager {
     /// Check whether or not a regex network filter matches a certain URL pattern, using the
     /// [`RegexManager`]'s managed regex storage.
-    pub(crate) fn matches<'a, FiltersIter>(
+    fn matches<'a, FiltersIter>(
         &mut self,
         mask: NetworkFilterMask,
         filters: FiltersIter,
@@ -271,7 +279,9 @@ impl RegexManager {
             }
         }
     }
+}
 
+impl RegexManager {
     /// The [`RegexManager`] is just a struct and doesn't manage any worker threads, so this method
     /// must be called periodically to ensure that it can track usage patterns of regexes over
     /// time. This method will handle periodically discarding filters if necessary.

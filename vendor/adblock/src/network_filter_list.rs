@@ -78,7 +78,7 @@ impl NetworkFilterList<'_> {
         )
     }
 
-    fn is_empty(&self) -> bool {
+    pub(crate) fn is_empty(&self) -> bool {
         self.list.filter_map_index().is_empty()
             && self.list.opt_domains_map_index().is_empty()
             && self.list.opt_to_domains_map_index().is_empty()
@@ -129,37 +129,44 @@ impl NetworkFilterList<'_> {
         regex_manager: &mut RegexManager,
         mut on_match: impl FnMut(FlatNetworkFilter<'_>) -> bool,
     ) -> bool {
+        self.visit_candidates(ctx, &ctx.request.request_tokens, |filter| {
+            filter.matches(ctx, regex_manager) && on_match(filter)
+        })
+    }
+
+    /// Let bounded modifiers charge a candidate before matching its scope.
+    pub(crate) fn visit_candidates(
+        &self,
+        ctx: &RequestContext,
+        url_tokens: &[Hash],
+        mut candidate: impl FnMut(FlatNetworkFilter<'_>) -> bool,
+    ) -> bool {
         if self.is_empty() {
             return false;
         }
         let request = ctx.request;
-        let mut visit =
-            |map, tokens| self.match_filters(&map, tokens, ctx, regex_manager, &mut on_match);
+        let mut visit = |map, tokens| self.visit_bucket(&map, tokens, &mut candidate);
         visit(
             self.get_opt_domains_map(),
             request.source_hostname_hashes.as_deref().unwrap_or(&[]),
         ) || visit(
             self.get_opt_to_domains_map(),
             request.hostname_hashes.as_deref().unwrap_or(&[]),
-        ) || visit(self.get_filter_map(), &request.request_tokens)
+        ) || visit(self.get_filter_map(), url_tokens)
     }
 
-    /// Invokes `on_match` for each matching filter. Returns `true` if `on_match` requested an early
-    /// stop by returning `true`.
-    fn match_filters(
+    fn visit_bucket(
         &self,
         filter_map: &FlatNetworkFilterMap<'_>,
         tokens: &[Hash],
-        ctx: &RequestContext,
-        regex_manager: &mut RegexManager,
-        on_match: &mut impl FnMut(FlatNetworkFilter<'_>) -> bool,
+        candidate: &mut impl FnMut(FlatNetworkFilter<'_>) -> bool,
     ) -> bool {
         for token in tokens {
             if let Some(iter) = filter_map.get(to_short_hash(*token)) {
                 for fb_filter in iter {
                     let filter = FlatNetworkFilter::new(&fb_filter, self.filter_data_context);
 
-                    if filter.matches(ctx, regex_manager) && on_match(filter) {
+                    if candidate(filter) {
                         return true;
                     }
                 }

@@ -4,7 +4,7 @@ use crate::filters::filter_data_context::{DomainId, FilterDataContext, RequestCo
 use crate::filters::network::{NetworkFilterMask, NetworkFilterMaskHelper, NetworkMatchable};
 use crate::flatbuffers::unsafe_tools::{ScalarIndex, fb_vector_to_index};
 
-use crate::regex_manager::RegexManager;
+use crate::regex_manager::UrlPatternMatcher;
 use crate::resources::PermissionMask;
 
 use crate::filters::flatbuffer_generated::fb;
@@ -255,11 +255,10 @@ impl NetworkFilterMaskHelper for FlatNetworkFilter<'_> {
     }
 }
 
-impl NetworkMatchable for FlatNetworkFilter<'_> {
-    fn matches(&self, ctx: &RequestContext, regex_manager: &mut RegexManager) -> bool {
+impl FlatNetworkFilter<'_> {
+    pub(crate) fn matches_options(&self, ctx: &RequestContext) -> bool {
         use crate::filters::network_matchers::{
             check_excluded_domains_mapped, check_included_domains_mapped, check_options,
-            check_pattern,
         };
         let request = ctx.request;
         if !check_options(self.mask, request) {
@@ -284,13 +283,20 @@ impl NetworkMatchable for FlatNetworkFilter<'_> {
                 return false;
             }
         }
-        check_pattern(
-            self.mask,
-            self.patterns().iter(),
-            self.hostname(),
-            self.key,
-            request,
-            regex_manager,
-        )
+        true
+    }
+}
+
+impl NetworkMatchable for FlatNetworkFilter<'_> {
+    fn matches(&self, ctx: &RequestContext, matcher: &mut impl UrlPatternMatcher) -> bool {
+        self.matches_options(ctx)
+            && crate::filters::network_matchers::check_pattern(
+                self.mask,
+                self.patterns().iter(),
+                self.hostname(),
+                self.key,
+                ctx.request,
+                matcher,
+            )
     }
 }

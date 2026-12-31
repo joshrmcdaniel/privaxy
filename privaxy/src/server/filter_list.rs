@@ -23,6 +23,7 @@ pub(crate) fn parse_options(trusted: bool) -> ParseOptions {
 }
 
 pub(crate) struct FilterList {
+    pub custom: bool,
     pub name: String,
     pub contents: String,
     pub trusted: bool,

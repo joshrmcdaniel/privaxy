@@ -118,16 +118,30 @@ impl RequestUrl {
     pub fn domain(&self) -> &str {
         &self.url[self.hostname_pos.0 + self.domain.0..self.hostname_pos.0 + self.domain.1]
     }
+
+    pub(crate) fn same_site(&self, other: &Self) -> bool {
+        match (
+            crate::utils::ip_literal(self.hostname()),
+            crate::utils::ip_literal(other.hostname()),
+        ) {
+            (Some(a), Some(b)) => a == b,
+            (None, None) => self.domain().eq_ignore_ascii_case(other.domain()),
+            _ => false,
+        }
+    }
 }
 
 /// Return the start and end indices of the domain of the given hostname.
 pub(crate) fn get_host_domain(host: &str) -> (usize, usize) {
+    let host = host.strip_suffix('.').unwrap_or(host);
     #[cfg(not(feature = "embedded-domain-resolver"))]
     let domain_resolver = DOMAIN_RESOLVER.get().expect("An external domain resolver must be set when the `embedded-domain-resolver` feature is disabled.");
     #[cfg(feature = "embedded-domain-resolver")]
     let domain_resolver = DefaultResolver;
 
-    domain_resolver.get_host_domain(host)
+    // The suffix lookup is case-sensitive. ASCII folding preserves byte
+    // offsets into the original URL, including for multi-label suffixes.
+    domain_resolver.get_host_domain(&crate::utils::cow_ascii_lowercase(host))
 }
 
 /// Return whether `domain` is itself only a public suffix (e.g. `co.uk` or

@@ -545,7 +545,7 @@ fn validate_filter_content_type(
     )))
 }
 
-// Validation of a response-only list can itself compile regular expressions.
+// Validation of response or query rules can itself compile regular expressions.
 // Keep this off request workers for both downloads and cache hits.
 async fn validated_filter(filter: &Filter, contents: String) -> super::ConfigurationResult<String> {
     let filter = filter.clone();
@@ -568,10 +568,14 @@ fn validate_filter_rules(filter: &Filter, contents: &str) -> super::Configuratio
     // Preserve the cache check across conditional branches. A valid list may
     // have no rules for this platform. Stop at the first usable rule.
     let options = parse_options(is_trusted_source(&filter.url));
+    let mut parser = adblock::lists::FilterParser::default();
     let mut response_error = None;
     let has_rule = contents.lines().any(|line| {
         let line = line.trim().trim_start_matches('\u{feff}');
-        match adblock::lists::parse_filter(line, false, options) {
+        match parser
+            .parse(line, false, options)
+            .map_err(|failure| failure.error)
+        {
             Ok(_) => true,
             Err(adblock::lists::FilterParseError::Network(
                 adblock::filters::network::NetworkFilterError::Response(reason),
@@ -661,6 +665,7 @@ pub(crate) async fn get_filters_content(
                     filter_content.len()
                 );
                 filters.push(FilterList {
+                    custom: false,
                     name: filter.diagnostic_title().to_owned(),
                     contents: filter_content,
                     trusted: is_trusted_source(&filter.url),
@@ -694,6 +699,7 @@ pub(crate) async fn get_filters_content(
     // and scope together so conditional blocks can span multiple lines.
     if !configuration.custom_filters.is_empty() {
         filters.push(FilterList {
+            custom: true,
             name: "Custom filters".to_owned(),
             contents: configuration.custom_filters.join("\n"),
             trusted: true,
@@ -813,6 +819,16 @@ mod tests {
             .unwrap_err()
             .to_string()
             .contains("flag"));
+    }
+
+    #[test]
+    fn subscription_validation_skips_repeated_invalid_selectors_until_a_usable_rule() {
+        let filter = cached_filter();
+        let invalid = "*$removeparam=/[a-z]{1,32}extraflag=|^$/\n".repeat(64);
+        assert!(validate_filter_rules(&filter, &format!("{invalid}/blocked.js")).is_ok());
+        assert!(validate_filter_rules(&filter, &format!("/blocked.js\n{invalid}")).is_ok());
+        let failure = validate_filter_rules(&filter, &invalid).unwrap_err();
+        assert!(failure.to_string().contains("no parseable filter rules"));
     }
 
     #[test]

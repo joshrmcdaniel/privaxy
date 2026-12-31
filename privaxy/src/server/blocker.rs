@@ -115,13 +115,32 @@ fn build_engine(filters: Vec<FilterList>) -> Engine {
         let options = parse_options(filter.trusted);
         // Submit each list intact. Network, response and cosmetic rules share
         // the same parser, permissions and rejection diagnostics.
-        filter_set.add_filter_list(parsed.lines.join("\n"), options);
+        let contents = parsed.lines.join("\n");
+        if filter.custom {
+            filter_set.add_custom_filter_list(contents, options);
+        } else {
+            filter_set.add_filter_list(contents, options);
+        }
         sources.push((filter.name, BTreeMap::<String, usize>::new()));
     }
 
+    let mut over_limit = 0;
     let mut adblock_engine = Engine::new_with_filter_set_reporting(filter_set, |index, failure| {
+        if matches!(
+            failure.error,
+            adblock::lists::FilterParseError::Network(
+                adblock::filters::network::NetworkFilterError::RemoveparamRegexLimit
+            )
+        ) {
+            over_limit += 1;
+        }
         *sources[index].1.entry(reason(failure)).or_default() += 1;
     });
+    if over_limit > 0 {
+        log::warn!(
+            "Query regex limit exceeded across enabled lists. Skipped {over_limit} removal actions"
+        );
+    }
     let debug = adblock_engine.get_debug_info();
     for modifier in debug.disabled_response_modifiers {
         log::warn!("{modifier} rule limit exceeded, disabling this modifier for this snapshot");
@@ -325,6 +344,7 @@ mod tests {
 
     fn list(contents: &str) -> FilterList {
         FilterList {
+            custom: false,
             name: "Test list".to_owned(),
             contents: contents.to_owned(),
             trusted: false,

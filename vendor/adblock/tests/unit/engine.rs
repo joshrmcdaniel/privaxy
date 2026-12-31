@@ -83,7 +83,7 @@ mod tests {
     fn deserialization_generate_simple() {
         let mut engine = Engine::new_with_list_text("ad-banner");
         let data = engine.serialize().to_vec();
-        // Privaxy's format 0x8b has separate replace and jsonprune indexes.
+        // Privaxy's format has separate replace and jsonprune indexes.
         const EXPECTED_HASH: u64 = 17072929830299835425;
         assert_eq!(
             hash_without_header(&data),
@@ -94,15 +94,17 @@ mod tests {
     }
 
     #[test]
-    fn reject_stock_014_cache_before_reading_response_indexes() {
+    fn reject_incompatible_modifier_snapshots() {
         let mut engine = Engine::new_with_list_text("ad-banner");
         let mut data = engine.serialize();
-        assert_eq!(data[4], 0x8b);
-        data[4] = 11; // Unpatched 0.14.0 format
-        assert!(matches!(
-            engine.deserialize(&data),
-            Err(DeserializationError::VersionMismatch(11))
-        ));
+        assert_eq!(data[4], 0x95);
+        for version in std::iter::once(11).chain(0x8b..0x95) {
+            data[4] = version;
+            assert!(matches!(
+                engine.deserialize(&data),
+                Err(DeserializationError::VersionMismatch(found)) if found == version
+            ));
+        }
     }
 
     #[test]

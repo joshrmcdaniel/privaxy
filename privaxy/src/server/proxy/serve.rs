@@ -1024,6 +1024,37 @@ mod tests {
     }
 
     #[test]
+    fn mixed_case_hostname_matching_preserves_the_outbound_authority() {
+        let engine = adblock::Engine::new_with_list_text(
+            "||login.test^$removeparam=track\n\
+             @@||login.test/callback?$removeparam,from=login.test,to=login.test,1p",
+        );
+        let apply = |url: &str| {
+            let uri = url.parse::<Uri>().unwrap();
+            let matched = url_for_matching(&uri);
+            let request =
+                adblock::request::Request::new(&matched, "https://LoGiN.TEST/", "xhr", "POST")
+                    .unwrap();
+            let result = engine.check_network_request(&request);
+            assert!(!result.should_block());
+            result.rewritten_url.map(|edited| {
+                rewritten_query_url(&uri, &matched, &edited).expect("only the query can change")
+            })
+        };
+        assert_eq!(
+            apply("https://LOGIN.TeSt.:443/callback?track=x&state=S"),
+            None
+        );
+        for port in [443, 8443] {
+            let base = format!("https://LOGIN.TeSt.:{port}/Keep%2FCase");
+            assert_eq!(
+                apply(&format!("{base}?track=x&State=A%2FB")),
+                Some(format!("{base}?State=A%2FB"))
+            );
+        }
+    }
+
+    #[test]
     fn query_rewrites_cannot_change_the_selected_destination_or_path() {
         let uri = "https://example.test:443/a?track=x&keep=1".parse().unwrap();
         let apply = |new| rewritten_query_url(&uri, &url_for_matching(&uri), new);

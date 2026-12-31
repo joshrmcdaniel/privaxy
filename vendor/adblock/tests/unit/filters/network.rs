@@ -977,8 +977,9 @@ mod parse_tests {
     #[test]
     fn parses_removeparam() {
         {
-            let filter = NetworkFilter::parse("||foo.com^$removeparam", true, Default::default());
-            assert!(filter.is_err());
+            let filter =
+                NetworkFilter::parse("||foo.com^$removeparam", true, Default::default()).unwrap();
+            assert_eq!(filter.modifier_option, Some(""));
         }
         {
             let filter = NetworkFilter::parse("$~removeparam=test", true, Default::default());
@@ -986,8 +987,9 @@ mod parse_tests {
         }
         {
             let filter =
-                NetworkFilter::parse("@@||foo.com^$removeparam=test", true, Default::default());
-            assert!(filter.is_err());
+                NetworkFilter::parse("@@||foo.com^$removeparam=test", true, Default::default())
+                    .unwrap();
+            assert!(filter.is_exception() && filter.is_removeparam());
         }
         {
             let filter = NetworkFilter::parse("||foo.com^$removeparam=", true, Default::default());
@@ -1017,7 +1019,7 @@ mod parse_tests {
         {
             let filter =
                 NetworkFilter::parse("||foo.com^$removeparam=/abc.*/", true, Default::default());
-            assert_eq!(filter, Err(NetworkFilterError::RemoveparamRegexUnsupported));
+            assert!(filter.unwrap().is_removeparam());
         }
         {
             let filter =

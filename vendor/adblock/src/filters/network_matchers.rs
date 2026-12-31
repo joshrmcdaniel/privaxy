@@ -10,7 +10,7 @@ use memchr::memmem;
 use crate::filters::filter_data_context::DomainId;
 use crate::filters::network::{NetworkFilterMask, NetworkFilterMaskHelper};
 use crate::flatbuffers::containers::sorted_index::SortedIndex;
-use crate::regex_manager::RegexManager;
+use crate::regex_manager::UrlPatternMatcher;
 use crate::request;
 use crate::utils;
 
@@ -85,41 +85,18 @@ fn hostname_label_anchored(
     left_ok && right_ok
 }
 
-/// Part of `url` following the occurrence of `filter_hostname` at `rel` within
-/// `request_hostname`, which the caller has established anchors the request.
-///
-/// If `request_hostname` cannot be found verbatim in `url` (e.g. a
-/// case-sensitive match against an uppercased URL), fall back to the first raw
-/// occurrence of `filter_hostname`; an empty tail if there is none either.
+/// Match the tail at the parsed authority, including the case-sensitive URL.
+/// Ordinary rules with an empty hostname (e.g. `||/pattern`) search the full URL.
 fn get_url_after_hostname<'a>(
-    url: &'a str,
-    request_hostname: &str,
+    request: &'a request::Request,
+    case_sensitive: bool,
     rel: usize,
     filter_hostname: &str,
-) -> &'a str {
+) -> Option<&'a str> {
     if filter_hostname.is_empty() {
-        // An empty filter hostname (e.g. `||/pattern`) anchors anywhere, so
-        // the whole URL is left to match against.
-        return url;
+        return Some(request.get_url(case_sensitive));
     }
-    match url_offset_after_hostname(url, request_hostname, rel, filter_hostname.len()) {
-        Some(end) => &url[end..],
-        None => memmem::find(url.as_bytes(), filter_hostname.as_bytes())
-            .map_or("", |at| &url[at + filter_hostname.len()..]),
-    }
-}
-
-/// Byte index just after the occurrence of `filter_hostname` at `rel` within
-/// `request_hostname`, or `None` if the request hostname is not verbatim in
-/// `url`.
-fn url_offset_after_hostname(
-    url: &str,
-    request_hostname: &str,
-    rel: usize,
-    filter_hostname_len: usize,
-) -> Option<usize> {
-    memmem::find(url.as_bytes(), request_hostname.as_bytes())
-        .map(|host_at| host_at + rel + filter_hostname_len)
+    request.after_hostname(case_sensitive, rel + filter_hostname.len())
 }
 
 /// Handle hostname anchored filters, given 'hostname' from ||hostname and
@@ -198,85 +175,26 @@ where
 }
 
 // pattern*^
-fn check_pattern_regex_filter_at<'a, FiltersIter>(
-    mask: NetworkFilterMask,
-    filters: FiltersIter,
-    key: u64,
-    request: &request::Request,
-    start_from: usize,
-    regex_manager: &mut RegexManager,
-) -> bool
-where
-    FiltersIter: Iterator<Item = &'a str> + ExactSizeIterator,
-{
-    let request_url = request.get_url(mask.match_case());
-    regex_manager.matches(mask, filters, key, &request_url[start_from..])
-}
-
-fn check_pattern_regex_filter<'a, FiltersIter>(
-    mask: NetworkFilterMask,
-    filters: FiltersIter,
-    key: u64,
-    request: &request::Request,
-    regex_manager: &mut RegexManager,
-) -> bool
-where
-    FiltersIter: Iterator<Item = &'a str> + ExactSizeIterator,
-{
-    check_pattern_regex_filter_at(mask, filters, key, request, 0, regex_manager)
-}
-
-// ||pattern*^
 fn check_pattern_hostname_anchor_regex_filter<'a, FiltersIter>(
     mask: NetworkFilterMask,
     filters: FiltersIter,
     hostname: Option<&'a str>,
     key: u64,
     request: &request::Request,
-    regex_manager: &mut RegexManager,
+    matcher: &mut impl UrlPatternMatcher,
 ) -> bool
 where
     FiltersIter: Iterator<Item = &'a str> + ExactSizeIterator,
 {
-    let request_url = request.get_url(mask.match_case());
+    let hostname = hostname.expect("hostname anchor must have a hostname");
     let hostname_is_regex = mask.contains(NetworkFilterMask::IS_HOSTNAME_REGEX);
-    hostname
-        .as_ref()
-        .map(|hostname| {
-            let start_from =
-                match anchored_hostname_index(hostname, &request.hostname, hostname_is_regex) {
-                    Some(rel) => {
-                        url_offset_after_hostname(
-                            request_url,
-                            &request.hostname,
-                            rel,
-                            hostname.len(),
-                        )
-                        // The request hostname is not verbatim in the URL
-                        // (e.g. a case-sensitive match): fall back to the
-                        // first raw occurrence of the filter hostname, as
-                        // before #776.
-                        .unwrap_or_else(|| {
-                            memmem::find(request_url.as_bytes(), hostname.as_bytes())
-                                .unwrap_or_default()
-                                + hostname.len()
-                        })
-                    }
-                    // An empty filter hostname anchors anywhere.
-                    None if hostname.is_empty() => 0,
-                    // No label-boundaried occurrence of the filter hostname.
-                    None => return false,
-                };
-            check_pattern_regex_filter_at(
-                mask,
-                filters,
-                key,
-                request,
-                start_from.min(request_url.len()),
-                regex_manager,
-            )
-        })
-        .unwrap_or_else(|| unreachable!()) // no match if filter has no hostname - should be unreachable
+    let Some(rel) = anchored_hostname_index(hostname, &request.hostname, hostname_is_regex)
+        .or_else(|| hostname.is_empty().then_some(0))
+    else {
+        return false;
+    };
+    get_url_after_hostname(request, mask.match_case(), rel, hostname)
+        .is_some_and(|tail| matcher.matches(mask, filters, key, tail))
 }
 
 // ||pattern|
@@ -289,36 +207,24 @@ fn check_pattern_hostname_right_anchor_filter<'a, FiltersIter>(
 where
     FiltersIter: Iterator<Item = &'a str> + ExactSizeIterator,
 {
-    hostname
-        .as_ref()
-        .map(|hostname| {
-            if is_anchored_by_hostname(
-                hostname,
-                &request.hostname,
-                mask.contains(NetworkFilterMask::IS_HOSTNAME_REGEX),
-            ) {
-                if filters.len() == 0 {
-                    // In this specific case it means that the specified hostname should match
-                    // at the end of the hostname of the request. This allows to prevent false
-                    // positive like ||foo.bar which would match https://foo.bar.baz where
-                    // ||foo.bar^ would not.
-                    // A trailing dot in either hostname (e.g. `example.com.`) is treated as
-                    // equivalent to no trailing dot for matching purposes.
-                    let request_hostname = request
-                        .hostname
-                        .strip_suffix('.')
-                        .unwrap_or(&request.hostname);
-                    let filter_hostname = hostname.strip_suffix('.').unwrap_or(hostname);
-                    request_hostname.len() == filter_hostname.len()        // if lengths are equal, hostname equality is implied by anchoring check
-                          || request_hostname.ends_with(filter_hostname)
-                } else {
-                    check_pattern_right_anchor_filter(mask, filters, request)
-                }
-            } else {
-                false
-            }
-        })
-        .unwrap_or_else(|| unreachable!()) // no match if filter has no hostname - should be unreachable
+    let hostname = hostname.expect("hostname anchor must have a hostname");
+    let hostname_is_regex = mask.contains(NetworkFilterMask::IS_HOSTNAME_REGEX);
+    if filters.len() == 0 && !hostname.is_empty() {
+        // Test the label boundary at the suffix itself. An earlier whole
+        // label cannot authorize a partial match inside the final label.
+        // An explicit root dot on an ordinary filter remains significant.
+        let host = request.hostname.as_str();
+        let host = if hostname.ends_with('.') {
+            host
+        } else {
+            host.strip_suffix('.').unwrap_or(host)
+        };
+        return host.strip_suffix(hostname).is_some_and(|prefix| {
+            hostname_label_anchored(hostname, host, prefix.len(), hostname_is_regex)
+        });
+    }
+    is_anchored_by_hostname(hostname, &request.hostname, hostname_is_regex)
+        && check_pattern_right_anchor_filter(mask, filters, request)
 }
 
 // |||pattern|
@@ -345,12 +251,14 @@ where
             else {
                 return false;
             };
-            let request_url = request.get_url(mask.match_case());
             if filters.len() == 0 {
                 return true;
             }
-            let url_after_hostname =
-                get_url_after_hostname(request_url, &request.hostname, rel, hostname);
+            let Some(url_after_hostname) =
+                get_url_after_hostname(request, mask.match_case(), rel, hostname)
+            else {
+                return false;
+            };
             filters.any(|f| {
                 // Since it must follow immediatly after the hostname and be a suffix of
                 // the URL, we conclude that filter must be equal to the part of the
@@ -385,9 +293,11 @@ where
             if filters.len() == 0 {
                 return true;
             }
-            let request_url = request.get_url(mask.match_case());
-            let url_after_hostname =
-                get_url_after_hostname(request_url, &request.hostname, rel, hostname);
+            let Some(url_after_hostname) =
+                get_url_after_hostname(request, mask.match_case(), rel, hostname)
+            else {
+                return false;
+            };
             filters.any(|f| {
                 // Since this is not a regex, the filter pattern must follow the hostname
                 // with nothing in between. So we extract the part of the URL following
@@ -421,9 +331,11 @@ where
             if filters.len() == 0 {
                 return true;
             }
-            let request_url = request.get_url(mask.match_case());
-            let url_after_hostname =
-                get_url_after_hostname(request_url, &request.hostname, rel, hostname);
+            let Some(url_after_hostname) =
+                get_url_after_hostname(request, mask.match_case(), rel, hostname)
+            else {
+                return false;
+            };
             filters.any(|f| {
                 // Filter hostname does not necessarily have to be a full, proper hostname, part of it can be lumped together with the URL
                 url_after_hostname.contains(f)
@@ -440,7 +352,7 @@ pub fn check_pattern<'a, FiltersIter>(
     hostname: Option<&'a str>,
     key: u64,
     request: &request::Request,
-    regex_manager: &mut RegexManager,
+    matcher: &mut impl UrlPatternMatcher,
 ) -> bool
 where
     FiltersIter: Iterator<Item = &'a str> + ExactSizeIterator,
@@ -448,12 +360,7 @@ where
     if mask.is_hostname_anchor() {
         if mask.is_regex() {
             check_pattern_hostname_anchor_regex_filter(
-                mask,
-                filters,
-                hostname,
-                key,
-                request,
-                regex_manager,
+                mask, filters, hostname, key, request, matcher,
             )
         } else if mask.is_right_anchor() && mask.is_left_anchor() {
             check_pattern_hostname_left_right_anchor_filter(mask, filters, hostname, request)
@@ -465,7 +372,7 @@ where
             check_pattern_hostname_anchor_filter(mask, filters, hostname, request)
         }
     } else if mask.is_regex() || mask.is_complete_regex() {
-        check_pattern_regex_filter(mask, filters, key, request, regex_manager)
+        matcher.matches(mask, filters, key, request.get_url(mask.match_case()))
     } else if mask.is_left_anchor() && mask.is_right_anchor() {
         check_pattern_left_right_anchor_filter(mask, filters, request)
     } else if mask.is_left_anchor() {

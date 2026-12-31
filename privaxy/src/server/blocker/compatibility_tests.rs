@@ -8,6 +8,7 @@ fn compatibility_corpus_reconciles_diagnostics_with_engine_decisions() {
     #[derive(Deserialize)]
     struct Case {
         url: String,
+        source: Option<String>,
         r#type: String,
         #[serde(default)]
         block: bool,
@@ -48,6 +49,7 @@ fn compatibility_corpus_reconciles_diagnostics_with_engine_decisions() {
         );
 
         let engine = build_engine(vec![FilterList {
+            custom: false,
             name: snapshot.dialect,
             contents,
             trusted: snapshot.trusted,
@@ -59,8 +61,8 @@ fn compatibility_corpus_reconciles_diagnostics_with_engine_decisions() {
         assert_eq!(source.parse_error as usize, report.rejected);
         assert!(source.invalid_lines.is_empty());
         for case in snapshot.requests {
-            let request =
-                Request::new(&case.url, "https://site.test/", &case.r#type, "GET").unwrap();
+            let source = case.source.as_deref().unwrap_or("https://site.test/");
+            let request = Request::new(&case.url, source, &case.r#type, "GET").unwrap();
             let result = engine.check_network_request(&request);
             assert_eq!(result.should_block(), case.block, "{}", case.url);
             assert_eq!(result.exception.is_some(), case.exception, "{}", case.url);
@@ -125,6 +127,7 @@ async fn replay_filter_snapshots() {
             snapshot.rejected
         );
         lists.push(FilterList {
+            custom: false,
             name: snapshot.file.clone(),
             trusted: snapshot.trusted,
             contents,
@@ -181,4 +184,56 @@ async fn replay_filter_snapshots() {
         hex::encode(decisions.finalize()),
         "e329faaab06c02dc7196f01472f42288f841ec120a3b9993a7f8348acb631adb"
     );
+
+    // The original traffic corpus has no query rewrites. Exercise a real
+    // literal rule with repeated bucket keys on either side of the token cap.
+    let mut restored = Engine::default();
+    restored.deserialize(&engine.serialize()).unwrap();
+    for matcher in [&engine, &restored] {
+        // Real script and whole-query rules with adversarial URL prefixes.
+        let distinct = |n| (0..n).map(|i| format!("{i:02}*")).collect::<String>();
+        for padding in [
+            "aa*".repeat(252),
+            distinct(251),
+            distinct(252),
+            distinct(512),
+            distinct(1600),
+            distinct(4100),
+        ] {
+            let padded = format!("https://cdn.test/{padding}/adsensebase.js");
+            let script = Request::new(&padded, "https://site.test/", "script", "GET").unwrap();
+            assert!(matcher.check_network_request(&script).should_block());
+            // Very long requests still block scripts, but an incomplete
+            // query scan cannot safely rule out a late exemption.
+            let url = format!("https://shop.test/?pjclid=1&x={padding}");
+            let request = Request::new(&url, "https://site.test/", "xhr", "GET").unwrap();
+            let result = matcher.check_network_request(&request);
+            assert!(!result.should_block());
+            let expected = (padding.matches('*').count() < 4096)
+                .then(|| format!("https://shop.test/?x={padding}"));
+            assert_eq!(result.rewritten_url, expected);
+        }
+        for (host, expected) in [
+            ("uatracer.link.notuatracer.link", None),
+            ("UaTracer.LiNk.NotUaTracer.LiNk.", None),
+            ("uatracer.link", Some("https://uatracer.link/callback")),
+            ("UAtracer.LINK.", Some("https://UAtracer.LINK./callback")),
+        ] {
+            let url = format!("https://{host}/callback?code=K&state=S");
+            let request = Request::new(&url, "https://site.test/", "xhr", "POST").unwrap();
+            let result = matcher.check_network_request(&request);
+            assert_eq!(result.rewritten_url.as_deref(), expected, "{host}");
+        }
+        for repetitions in [18, 19, 250, 251] {
+            let pad = "amazon.".repeat(repetitions);
+            let url = format!("https://shop.test/?pjclid=1&x={pad}");
+            let request = Request::new(&url, "https://site.test/", "xhr", "GET").unwrap();
+            let result = matcher.check_network_request(&request);
+            assert!(!result.should_block());
+            assert_eq!(
+                result.rewritten_url,
+                Some(format!("https://shop.test/?x={pad}"))
+            );
+        }
+    }
 }
