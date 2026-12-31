@@ -1,0 +1,60 @@
+[
+  {
+    "dialect": "uBlock Origin",
+    "revision": "synthetic-v1",
+    "trusted": true,
+    "conditions": {"ext_ublock": true, "env_firefox": false},
+    "rules": [
+      "! Portable profile",
+      "!#if ext_ublock && !env_firefox",
+      "||ads.test^$script",
+      "@@||ads.test/keep.js$script",
+      "!#else",
+      "||inactive.test^",
+      "||inactive.test^$urlskip=1",
+      "!#endif",
+      "||third.test^$script,denyallow=asset.test,urlskip=1",
+      "@@||keep.test^$redirect-rule",
+      "site.test##.sponsor",
+      "site.test##^script:has-text(ad)",
+      "||data.test/api?$replace=/old/new/"
+    ],
+    "network": 3,
+    "cosmetic": 1,
+    "rejected_lines": [9, 10, 12],
+    "requests": [
+      {"url": "https://ads.test/file.js", "type": "script", "block": true},
+      {"url": "https://ads.test/keep.js", "type": "script", "exception": true},
+      {"url": "https://ads.test/file.js", "type": "image"},
+      {"url": "https://inactive.test/file.js", "type": "script"},
+      {"url": "https://third.test/file.js", "type": "script"},
+      {"url": "https://data.test/api?q", "type": "xmlhttprequest", "response_actions": 1}
+    ]
+  },
+  {
+    "dialect": "AdGuard",
+    "revision": "synthetic-v1",
+    "trusted": false,
+    "conditions": {"adguard": false},
+    "rules": [
+      "!#if adguard",
+      "||inactive.test^",
+      "!#endif",
+      "||shop.test/api?$removeparam=track,xhr",
+      "@@||shop.test/api?$removeparam=track",
+      "||shop.test/api?$removeparam=/^utm_/",
+      "||shop.test/api?$removeparam",
+      "||data.test/api?$replace=/old/new/"
+    ],
+    "network": 1,
+    "cosmetic": 0,
+    "rejected_lines": [5, 6, 7, 8],
+    "requests": [
+      {"url": "https://shop.test/api?track=a&keep=b&track=c", "type": "xmlhttprequest", "rewrite": "https://shop.test/api?keep=b"},
+      {"url": "https://shop.test/api?track=a", "type": "xmlhttprequest", "rewrite": "https://shop.test/api"},
+      {"url": "https://shop.test/api?track&track=&Track=a&utm_source=b", "type": "xmlhttprequest"},
+      {"url": "https://shop.test/api?track=a", "type": "image"},
+      {"url": "https://data.test/api?q", "type": "xmlhttprequest"}
+    ]
+  }
+]

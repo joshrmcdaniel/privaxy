@@ -193,6 +193,14 @@ pub struct Filter {
 #[derive(Subcommand)]
 pub enum Filters {
     List,
+    /// Report rejected rules in a local, expanded list without contacting the daemon
+    Diagnose {
+        /// UTF-8 file or - for stdin
+        file: PathBuf,
+        /// Parse with the same permissions as custom filters and official uBO lists
+        #[arg(long)]
+        trusted: bool,
+    },
     /// Show response rule limits and disabled modifiers
     Status,
     Failures,

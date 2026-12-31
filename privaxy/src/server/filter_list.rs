@@ -124,6 +124,10 @@ struct Conditional {
 pub(crate) struct Preprocessed<'a> {
     pub lines: Vec<&'a str>,
     pub unknown_conditions: usize,
+}
+
+pub(crate) struct Directives<'a> {
+    pub unknown_conditions: usize,
     /// Zero-based source line and relative path, in source order.
     pub includes: Vec<(usize, &'a str)>,
 }
@@ -131,18 +135,35 @@ pub(crate) struct Preprocessed<'a> {
 /// Keep directive scope local to each list. Reject malformed structure instead
 /// of letting an unmatched directive accidentally disable the rest of a list.
 pub(crate) fn preprocess(contents: &str) -> Result<Preprocessed<'_>, String> {
-    preprocess_inner(contents, false)
+    let mut lines = Vec::new();
+    let directives = for_each_active_line(contents, |_, line| lines.push(line))?;
+    Ok(Preprocessed {
+        lines,
+        unknown_conditions: directives.unknown_conditions,
+    })
+}
+
+/// One-based positions refer to the original, expanded input. Discard any
+/// partial result if a subsequent directive invalidates the list.
+pub(crate) fn for_each_active_line<'a>(
+    contents: &'a str,
+    visit: impl FnMut(usize, &'a str),
+) -> Result<Directives<'a>, String> {
+    preprocess_inner(contents, false, visit)
 }
 
 /// Find active includes without losing the original conditional blocks. Each
 /// downloaded fragment is checked separately so it cannot close a parent's if.
-pub(crate) fn preprocess_for_download(contents: &str) -> Result<Preprocessed<'_>, String> {
-    preprocess_inner(contents, true)
+pub(crate) fn preprocess_for_download(contents: &str) -> Result<Directives<'_>, String> {
+    preprocess_inner(contents, true, |_, _| {})
 }
 
-fn preprocess_inner(contents: &str, allow_includes: bool) -> Result<Preprocessed<'_>, String> {
-    let mut result = Preprocessed {
-        lines: Vec::new(),
+fn preprocess_inner<'a>(
+    contents: &'a str,
+    allow_includes: bool,
+    mut visit: impl FnMut(usize, &'a str),
+) -> Result<Directives<'a>, String> {
+    let mut result = Directives {
         unknown_conditions: 0,
         includes: Vec::new(),
     };
@@ -195,7 +216,7 @@ fn preprocess_inner(contents: &str, allow_includes: bool) -> Result<Preprocessed
                     .ok_or_else(|| error("missing !#include path"))?;
                 result.includes.push((index, path));
             }
-            _ if active => result.lines.push(line),
+            _ if active => visit(index + 1, line),
             _ => {}
         }
     }

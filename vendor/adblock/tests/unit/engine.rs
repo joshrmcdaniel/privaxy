@@ -11,6 +11,68 @@ mod tests {
         hash(data_without_header)
     }
 
+    #[cfg(feature = "debug-info")]
+    #[test]
+    fn reporting_keeps_source_positions_and_omits_rejected_text_on_round_trip() {
+        let lists = || {
+            let mut set = FilterSet::new(true);
+            set.add_filter_list(
+                "! comment\n\n*$urlskip=secret-marker".into(),
+                Default::default(),
+            );
+            set.add_filter_list(
+                "*$redirect-rule\n||blocked.test^".into(),
+                Default::default(),
+            );
+            set
+        };
+        let original = Engine::new_with_filter_set(lists());
+        assert_eq!(
+            original.get_debug_info().source_info[0].invalid_lines,
+            ["*$urlskip=secret-marker"]
+        );
+        let mut errors = Vec::new();
+        let mut engine = Engine::new_with_filter_set_reporting(lists(), |source, failure| {
+            errors.push((source, failure.error.to_string()));
+        });
+        assert_eq!(
+            errors,
+            [
+                (0, "network filter error: unrecognised option".to_owned()),
+                (1, "network filter error: empty redirection".to_owned()),
+            ]
+        );
+        let bytes = engine.serialize();
+        assert!(
+            !bytes
+                .windows(b"secret-marker".len())
+                .any(|w| w == b"secret-marker")
+        );
+        engine.deserialize(&bytes).unwrap();
+        let sources = engine.get_debug_info().source_info;
+        assert_eq!(sources.len(), 2);
+        assert!(
+            sources
+                .iter()
+                .all(|s| s.invalid_lines.is_empty() && s.parse_error == 1)
+        );
+        let request = Request::new(
+            "https://blocked.test/ad",
+            "https://site.test/",
+            "script",
+            "GET",
+        )
+        .unwrap();
+        let matched = engine.check_network_request(&request);
+        assert!(matched.should_block());
+        assert_eq!(
+            matched.filter,
+            original.check_network_request(&request).filter
+        );
+        let location = matched.filter.unwrap().source_location.unwrap();
+        assert_eq!((location.source_index, location.line_number), (1, 1));
+    }
+
     const HASH_MISMATCH_MSG: &str = r#"
       A change has been detected in the serialized format! If the change is intentional:
       1. Update ADBLOCK_RUST_DAT_VERSION before updating the expected hashes

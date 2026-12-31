@@ -75,7 +75,9 @@ async fn web_precedes_filters_and_offline_boot_recovers() {
     assert_eq!(errors[0]["file_name"], "fixture.txt");
 
     // Bring the origin online and verify the effect of a manual refresh.
-    let (list, current) = tokio::sync::watch::channel(Some("/subscribed.js"));
+    let (list, current) = tokio::sync::watch::channel(Some(
+        "/subscribed.js$denyallow=assets.test\n/subscribed.js\n@@/subscribed.js$redirect-rule",
+    ));
     let subscription = warp::path("list").map(move || match *current.borrow() {
         Some(rules) => warp::reply::with_status(rules, http::StatusCode::OK),
         None => warp::reply::with_status("", http::StatusCode::SERVICE_UNAVAILABLE),

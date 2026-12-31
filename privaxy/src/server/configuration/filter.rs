@@ -6,12 +6,14 @@ use std::path::{Path, PathBuf};
 use tokio::fs;
 use url::Url;
 
-use crate::filter_list::{is_trusted_source, parse_options, preprocess, FilterList};
+use crate::filter_list::{for_each_active_line, is_trusted_source, parse_options, FilterList};
 
 mod download;
 
 use serde_with::{serde_as, DisplayFromStr};
 pub(crate) const FILTERS_DIRECTORY_NAME: &str = "filters";
+/// Maximum size of an expanded subscription or a local diagnostic input.
+pub const MAX_FILTER_LIST_BYTES: usize = 64 * 1024 * 1024;
 
 pub use privaxy_types::filters::FilterGroup;
 
@@ -300,7 +302,9 @@ pub(crate) fn calc_filter_filename(filename: &str) -> String {
 /// The web form can use the original URL as a title. It can differ from the
 /// parsed URL, or still contain a private link after the URL was edited.
 pub fn filter_diagnostic_title<'a>(title: &'a str, source: &str) -> &'a str {
-    if title.contains("://")
+    if title.len() > 128
+        || title.chars().any(char::is_control)
+        || title.contains("://")
         || (!source.is_empty() && title.contains(source))
         || Url::parse(title).is_ok_and(|url| matches!(url.scheme(), "http" | "https"))
     {
@@ -555,14 +559,14 @@ async fn validated_filter(filter: &Filter, contents: String) -> super::Configura
 
 /// Verifies at least one rule is present.
 fn validate_filter_rules(filter: &Filter, contents: &str) -> super::ConfigurationResult<()> {
-    preprocess(contents).map_err(|error| {
+    for_each_active_line(contents, |_, _| {}).map_err(|error| {
         super::ConfigurationError::FilterValidationError(format!(
             "{}: {error}",
             filter.diagnostic_title()
         ))
     })?;
-    // Validation also runs on cache hits. Stop at the first usable rule rather
-    // than parsing every list twice before building the blocking engine.
+    // Preserve the cache check across conditional branches. A valid list may
+    // have no rules for this platform. Stop at the first usable rule.
     let options = parse_options(is_trusted_source(&filter.url));
     let mut response_error = None;
     let has_rule = contents.lines().any(|line| {
@@ -774,6 +778,19 @@ mod tests {
         let mut empty = Vec::new();
         assert!(!migrate_ublock_sources(&mut empty));
         assert!(empty.is_empty());
+    }
+
+    #[test]
+    fn diagnostic_titles_are_bounded_and_single_line() {
+        assert_eq!(filter_diagnostic_title("Local", ""), "Local");
+        for title in [
+            "a\nb",
+            "a\x1bb",
+            &"x".repeat(129),
+            "https://private.test/key",
+        ] {
+            assert_eq!(filter_diagnostic_title(title, ""), "[redacted]");
+        }
     }
 
     #[test]

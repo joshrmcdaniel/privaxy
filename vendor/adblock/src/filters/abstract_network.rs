@@ -99,6 +99,41 @@ pub(crate) enum NetworkFilterOption<'a> {
 }
 
 impl NetworkFilterOption<'_> {
+    /// Canonical spelling for conflicts discovered after parsing aliases.
+    pub(crate) fn name(&self) -> &'static str {
+        match self {
+            Self::Domain(_) => "domain",
+            Self::To(_) => "to",
+            Self::Badfilter => "badfilter",
+            Self::Important => "important",
+            Self::MatchCase => "match-case",
+            Self::ThirdParty(_) => "third-party",
+            Self::FirstParty(_) => "first-party",
+            Self::Redirect(_) => "redirect",
+            Self::RedirectRule(_) => "redirect-rule",
+            Self::Csp(_) => "csp",
+            Self::Removeparam(_) => "removeparam",
+            Self::Response(ResponseKind::Replace, ..) => "replace",
+            Self::Response(ResponseKind::JsonPrune, ..) => "jsonprune",
+            Self::Generichide => "generichide",
+            Self::Document => "document",
+            Self::Image(_) => "image",
+            Self::Media(_) => "media",
+            Self::Object(_) => "object",
+            Self::Other(_) => "other",
+            Self::Ping(_) => "ping",
+            Self::Script(_) => "script",
+            Self::Stylesheet(_) => "stylesheet",
+            Self::Subdocument(_) => "subdocument",
+            Self::Popup(_) => "popup",
+            Self::XmlHttpRequest(_) => "xmlhttprequest",
+            Self::Websocket(_) => "websocket",
+            Self::Font(_) => "font",
+            Self::All => "all",
+            Self::Method(_) => "method",
+        }
+    }
+
     pub fn is_content_type(&self) -> bool {
         matches!(
             self,
@@ -137,6 +172,7 @@ impl AbstractNetworkFilter<'_> {
     pub(crate) fn parse<'a>(
         line: &'a str,
         opts: ParseOptions,
+        failing_option: &mut Option<&'a str>,
     ) -> Result<AbstractNetworkFilter<'a>, NetworkFilterError> {
         let mut filter_index_start: usize = 0;
         let mut filter_index_end: usize = line.len();
@@ -167,6 +203,7 @@ impl AbstractNetworkFilter<'_> {
                 exception,
                 response_index.is_some(),
                 opts,
+                failing_option,
             )?);
         }
 
@@ -208,6 +245,7 @@ fn parse_filter_options<'a>(
     exception: bool,
     response: bool,
     opts: ParseOptions,
+    failing_option: &mut Option<&'a str>,
 ) -> Result<Vec<NetworkFilterOption<'a>>, NetworkFilterError> {
     let mut result = vec![];
     let mut remaining = Some(raw_options);
@@ -216,6 +254,9 @@ fn parse_filter_options<'a>(
         // A modifier consumes exactly its own expression. Only then can a
         // comma begin a new option. Preserve the raw value for exceptions.
         let name = &options[..options.find(['=', ',']).unwrap_or(options.len())];
+        // Only the parser knows where an expression with embedded commas or
+        // dollar signs ends. Keep this token only if parsing it fails.
+        *failing_option = Some(name);
         let kind = match name.trim_start_matches('~') {
             "replace" => Some(ResponseKind::Replace),
             "jsonprune" => Some(ResponseKind::JsonPrune),
@@ -418,6 +459,7 @@ fn parse_filter_options<'a>(
             (_, _) => return Err(NetworkFilterError::UnrecognisedOption),
         });
     }
+    *failing_option = None;
     Ok(result)
 }
 

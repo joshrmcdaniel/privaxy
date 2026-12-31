@@ -13,7 +13,9 @@ use crate::filters::flatbuffer_generated::fb;
 use crate::filters::response::{ResponseIndex, ResponseKind};
 use crate::flatbuffers::containers::flat_serialize::{FlatBuilder, FlatSerialize};
 use crate::flatbuffers::unsafe_tools::{BytesOwner, VerifiedFlatbufferMemory};
-use crate::lists::{FilterParseError, FilterSet, ParseOptions, ParsedLine, parse_filter};
+use crate::lists::{
+    FilterParseError, FilterRejection, FilterSet, ParseOptions, ParsedLine, parse_filter_detailed,
+};
 use crate::request::Request;
 use crate::resources::{Resource, ResourceStorage, ResourceStorageBackend};
 use crate::{ResponseAction, ResponsePermissions};
@@ -27,6 +29,8 @@ pub use crate::regex_manager::{RegexDebugEntry, RegexDebugInfo};
 use crate::filters::{cosmetic::CosmeticFilter, network::NetworkFilter};
 
 use std::collections::HashSet;
+
+type RejectionReporter<'a> = &'a mut dyn FnMut(usize, &FilterRejection<'_>);
 
 /// Drives high-level blocking logic and is responsible for loading filter lists into an optimized
 /// format that can be queried efficiently.
@@ -138,15 +142,28 @@ impl Engine {
 
     #[doc(hidden)]
     pub fn new_with_filter_set_no_optimize(set: FilterSet) -> Self {
-        Self::new_with_filter_set_internal(set, false)
+        Self::new_with_filter_set_internal(set, false, None)
     }
 
     /// Loads rules from the given `FilterSet`.
     pub fn new_with_filter_set(set: FilterSet) -> Self {
-        Self::new_with_filter_set_internal(set, true)
+        Self::new_with_filter_set_internal(set, true, None)
     }
 
-    fn new_with_filter_set_internal(set: FilterSet, optimize: bool) -> Self {
+    /// Report each rejected rule once, with its zero-based source index.
+    /// Keep counts and accepted rule debug data, but omit rejected text from the snapshot.
+    pub fn new_with_filter_set_reporting(
+        set: FilterSet,
+        mut report: impl FnMut(usize, &FilterRejection<'_>),
+    ) -> Self {
+        Self::new_with_filter_set_internal(set, true, Some(&mut report))
+    }
+
+    fn new_with_filter_set_internal(
+        set: FilterSet,
+        optimize: bool,
+        mut report: Option<RejectionReporter<'_>>,
+    ) -> Self {
         let FilterSet {
             debug,
             ref list_sources,
@@ -162,7 +179,7 @@ impl Engine {
             let mut parse_error = 0;
             let mut invalid_lines = Vec::new();
             for (line_number, line) in list_source.list_text.lines().enumerate() {
-                let parsed_line = parse_filter(line, debug, list_source.parse_options);
+                let parsed_line = parse_filter_detailed(line, debug, list_source.parse_options);
                 match parsed_line {
                     Ok(ParsedLine::Network(filter)) => {
                         let debug_data = if debug {
@@ -180,12 +197,17 @@ impl Engine {
                         cosmetic_filter_cache_builder.add_filter(filter, &mut builder);
                         cosmetic_filter_count += 1;
                     }
-                    Err(FilterParseError::Comment | FilterParseError::Empty) => {
+                    Err(FilterRejection {
+                        error: FilterParseError::Comment | FilterParseError::Empty,
+                        ..
+                    }) => {
                         continue;
                     }
-                    Err(_) => {
+                    Err(failure) => {
                         parse_error += 1;
-                        if set.debug {
+                        if let Some(report) = &mut report {
+                            report(source_index, &failure);
+                        } else if set.debug {
                             invalid_lines.push(line);
                         }
                     }
@@ -203,7 +225,7 @@ impl Engine {
                 .as_ref()
                 .map(|v| builder.create_string(v.as_str()));
 
-            let invalid_lines = if set.debug {
+            let invalid_lines = if set.debug && report.is_none() {
                 Some(FlatSerialize::serialize(invalid_lines, &mut builder))
             } else {
                 None
